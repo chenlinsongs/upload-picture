@@ -2,6 +2,50 @@ import SwiftUI
 import PhotosUI // 导入 PhotosUI 框架
 import Photos // 导入 Photos 框架用于处理 Live Photo
 import AVFoundation // 导入 AVFoundation 用于处理视频
+import AVKit // 导入 AVKit 用于视频播放
+
+// MARK: - MediaItem 数据模型
+struct MediaItem: Identifiable {
+    let id = UUID()
+    let type: MediaType
+    var thumbnail: Image?
+    var data: Data?
+    var url: URL?
+    var duration: Double?
+    var uploadStatus: UploadStatus = .pending
+    var uploadProgress: Double = 0
+    
+    // Live Photo 相关数据
+    var livePhotoImageData: Data?
+    var livePhotoVideoURL: URL?
+    
+    enum MediaType {
+        case image
+        case livePhoto
+        case video
+    }
+    
+    enum UploadStatus: Equatable {
+        case pending
+        case uploading
+        case success
+        case failed(String)
+        
+        // 自定义相等性比较
+        static func == (lhs: UploadStatus, rhs: UploadStatus) -> Bool {
+            switch (lhs, rhs) {
+            case (.pending, .pending),
+                 (.uploading, .uploading),
+                 (.success, .success):
+                return true
+            case (.failed, .failed):
+                return true
+            default:
+                return false
+            }
+        }
+    }
+}
 
 struct ContentView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -15,13 +59,78 @@ struct ContentView: View {
     @State private var livePhotoVideoURL: URL?
     @State private var livePhotoImageData: Data?
     
+    // 视频相关状态
+    @State private var isVideo: Bool = false
+    @State private var videoURL: URL?
+    @State private var videoThumbnail: Image?
+    @State private var videoDuration: Double = 0
+    
+    // 批量上传相关状态
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var mediaItems: [MediaItem] = []
+    @State private var isBatchMode: Bool = false
+    @State private var isUploading: Bool = false
+    @State private var uploadedCount: Int = 0
+    @State private var totalCount: Int = 0
+    
     // 替换为您的服务器上传接口URL
-    private let serverURL = URL(string: "http://192.168.18.217:8082/image/upload")!
+    private let serverURL = URL(string: "http://192.168.18.208:8082/image/upload")!
+    private let livePhotoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-livephoto")!
+    private let videoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-video")!
     
     var body: some View {
         VStack {
-            // 显示选中的照片或Live Photo
-            if isLivePhoto, let livePhoto = livePhoto {
+            // 模式切换
+            Picker("上传模式", selection: $isBatchMode) {
+                Text("单个上传").tag(false)
+                Text("批量上传").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .padding()
+            .onChange(of: isBatchMode) {
+                // 切换模式时清空状态
+                if isBatchMode {
+                    resetPhotoStates()
+                } else {
+                    cleanupBatchTempFiles()
+                    mediaItems.removeAll()
+                    selectedPhotoItems.removeAll()
+                }
+            }
+            
+            if isBatchMode {
+                // 批量上传模式
+                batchUploadView
+            } else {
+                // 单个上传模式
+                singleUploadView
+            }
+        }
+        .padding()
+    }
+    
+    // MARK: - 单个上传视图
+    var singleUploadView: some View {
+        VStack {
+            // 显示选中的内容
+            if isVideo, let videoURL = videoURL {
+                // 显示视频
+                VideoPlayerView(url: videoURL)
+                    .frame(width: 300, height: 300)
+                    .cornerRadius(10)
+                
+                HStack {
+                    Text("🎬 视频")
+                        .font(.caption)
+                        .foregroundColor(.purple)
+                    
+                    if videoDuration > 0 {
+                        Text("时长: \(String(format: "%.1f", videoDuration))秒")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } else if isLivePhoto, let livePhoto = livePhoto {
                 // 显示 Live Photo
                 LivePhotoView(livePhoto: livePhoto)
                     .frame(width: 300, height: 300)
@@ -43,33 +152,77 @@ struct ContentView: View {
                 Image(systemName: "photo.on.rectangle.angled")
                     .imageScale(.large)
                     .foregroundStyle(.tint)
-                Text("选择一张照片或Live Photo")
+                Text("选择照片、Live Photo 或视频")
             }
             
-            // 支持选择包括 Live Photo 在内的照片
-            PhotosPicker("选择照片/Live Photo", 
+            // 支持选择照片、Live Photo 和视频
+            PhotosPicker("选择照片/Live Photo/视频", 
                         selection: $selectedPhotoItem,
-                        matching: .any(of: [.images, .livePhotos]))
+                        matching: .any(of: [.images, .livePhotos, .videos]))
                 .padding(.top)
             
+            // 上传按钮区域
+            VStack(spacing: 10) {
+                // 第一行：基础上传按钮
+                HStack(spacing: 15) {
+                    // 根据媒体类型显示不同的上传按钮
+                    if isVideo {
+                        Button("上传视频") {
+                            uploadStatus = "开始上传视频..."
+                            Task {
+                                await uploadVideo()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .disabled(videoURL == nil)
+                    } else {
             Button("上传图片") {
                 if let data = imageData {
-                    uploadStatus = "开始上传..."
+                                uploadStatus = "开始上传图片..."
                     Task {
                         await uploadImage(imageData: data)
                     }
                 } else {
                     uploadStatus = "请先选择一张图片"
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(imageData == nil)
+                        
+                        // 如果是 Live Photo，显示上传动图按钮
+                        if isLivePhoto {
+                            Button("上传动图") {
+                                uploadStatus = "开始上传动图..."
+                                Task {
+                                    await uploadLivePhotoVideo()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(livePhotoVideoURL == nil)
+                        }
+                    }
+                }
+                
+                // 第二行：Live Photo 完整上传按钮
+                if isLivePhoto {
+                    Button("上传完整Live Photo（图+视频）") {
+                        uploadStatus = "开始上传完整Live Photo..."
+                        Task {
+                            await uploadCompleteLivePhoto()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .disabled(imageData == nil || livePhotoVideoURL == nil)
                 }
             }
             .padding()
-            .buttonStyle(.borderedProminent)
-            .disabled(imageData == nil) // 如果没有图片数据，则禁用上传按钮
             
             Text(uploadStatus)
                 .padding()
+                .multilineTextAlignment(.center)
         }
-        .padding()
         // 当 selectedPhotoItem 发生变化时，异步加载 Data 和 Image
         .onChange(of: selectedPhotoItem) {
             Task {
@@ -78,18 +231,131 @@ struct ContentView: View {
         }
     }
     
-    // 加载选中的照片（可能是普通照片或 Live Photo）
+    // MARK: - 批量上传视图
+    var batchUploadView: some View {
+        VStack {
+            // 选择按钮
+            PhotosPicker(selection: $selectedPhotoItems,
+                        maxSelectionCount: 20,
+                        matching: .any(of: [.images, .livePhotos, .videos])) {
+                HStack {
+                    Image(systemName: "photo.on.rectangle.angled")
+                    Text("选择多个文件（最多20个）")
+                }
+                .font(.headline)
+                .foregroundColor(.blue)
+                .padding()
+                .background(Color.blue.opacity(0.1))
+                .cornerRadius(10)
+            }
+            .onChange(of: selectedPhotoItems) {
+                Task {
+                    await loadBatchMedia()
+                }
+            }
+            
+            // 已选择的文件列表
+            if !mediaItems.isEmpty {
+                Text("已选择 \(mediaItems.count) 个文件")
+                    .font(.headline)
+                    .padding(.top)
+                
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(mediaItems.indices, id: \.self) { index in
+                            MediaItemRow(item: mediaItems[index], index: index) {
+                                mediaItems.remove(at: index)
+                            }
+                        }
+                    }
+                    .padding()
+                }
+                .frame(maxHeight: 400)
+                
+                // 批量上传按钮
+                VStack(spacing: 10) {
+                    if isUploading {
+                        VStack {
+                            ProgressView(value: Double(uploadedCount), total: Double(totalCount))
+                                .progressViewStyle(.linear)
+                            
+                            Text("\(uploadedCount) / \(totalCount) 已上传")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding()
+                    } else {
+                        Button(action: {
+                            Task {
+                                await batchUpload()
+                            }
+                        }) {
+                            HStack {
+                                Image(systemName: "icloud.and.arrow.up")
+                                Text("批量上传全部")
+                            }
+                            .font(.headline)
+                            .foregroundColor(.white)
+                            .padding()
+                            .frame(maxWidth: .infinity)
+                            .background(Color.blue)
+                            .cornerRadius(10)
+                        }
+                        .disabled(mediaItems.isEmpty)
+                        
+                        Button(action: {
+                            cleanupBatchTempFiles()
+                            mediaItems.removeAll()
+                            selectedPhotoItems.removeAll()
+                        }) {
+                            HStack {
+                                Image(systemName: "trash")
+                                Text("清空列表")
+                            }
+                            .font(.subheadline)
+                            .foregroundColor(.red)
+                        }
+                        .disabled(mediaItems.isEmpty)
+                    }
+                }
+                .padding()
+            } else {
+                Spacer()
+                VStack(spacing: 20) {
+                    Image(systemName: "photo.stack")
+                        .font(.system(size: 60))
+                        .foregroundColor(.gray)
+                    Text("选择要批量上传的文件")
+                        .foregroundColor(.gray)
+                }
+                Spacer()
+            }
+        }
+    }
+    
+    // 加载选中的媒体（照片、Live Photo 或视频）
     private func loadSelectedPhoto() async {
         guard let selectedPhotoItem = selectedPhotoItem else {
             resetPhotoStates()
             return
         }
         
-        // 首先尝试加载为 Live Photo
-        if let livePhoto = try? await selectedPhotoItem.loadTransferable(type: PHLivePhoto.self) {
+        // 首先尝试加载为视频
+        if let movie = try? await selectedPhotoItem.loadTransferable(type: VideoTransferable.self) {
+            // 这是一个视频
+            self.isVideo = true
+            self.isLivePhoto = false
+            self.videoURL = movie.url
+            
+            // 获取视频信息
+            await extractVideoInfo(from: movie.url)
+            print("✅ 成功加载视频")
+            
+        } else if let livePhoto = try? await selectedPhotoItem.loadTransferable(type: PHLivePhoto.self) {
             // 这是一个 Live Photo
-            self.livePhoto = livePhoto
+            self.isVideo = false
             self.isLivePhoto = true
+            self.livePhoto = livePhoto
             print("✅ 成功加载 Live Photo")
             
             // 获取 Live Photo 的资源（图片和视频）
@@ -97,6 +363,7 @@ struct ContentView: View {
             
         } else if let data = try? await selectedPhotoItem.loadTransferable(type: Data.self) {
             // 这是一个普通照片
+            self.isVideo = false
             self.isLivePhoto = false
             self.livePhoto = nil
             self.imageData = data
@@ -106,11 +373,63 @@ struct ContentView: View {
                 print("✅ 成功加载普通照片")
             } else {
                 print("❌ 无法将 Data 转换为 UIImage")
-                self.selectedImage = nil
+                        self.selectedImage = nil
             }
         } else {
-            print("❌ 加载照片失败")
+            print("❌ 加载媒体失败")
             resetPhotoStates()
+        }
+    }
+    
+    // 提取视频信息（时长、缩略图等）
+    private func extractVideoInfo(from url: URL) async {
+        // 使用 AVURLAsset 代替已弃用的 AVAsset(url:)
+        let asset = AVURLAsset(url: url)
+        
+        // 获取视频时长
+        if let duration = try? await asset.load(.duration) {
+            self.videoDuration = CMTimeGetSeconds(duration)
+            print("📹 视频时长: \(String(format: "%.1f", videoDuration))秒")
+        }
+        
+        // 生成缩略图
+        let imageGenerator = AVAssetImageGenerator(asset: asset)
+        imageGenerator.appliesPreferredTrackTransform = true
+        
+        // 使用新的异步 API 生成缩略图（iOS 16.0+）
+        if #available(iOS 16.0, *) {
+            // 使用 Task-based API
+            do {
+                let (cgImage, _) = try await imageGenerator.image(at: .zero)
+                let uiImage = UIImage(cgImage: cgImage)
+                await MainActor.run {
+                    self.videoThumbnail = Image(uiImage: uiImage)
+                }
+                print("✅ 生成视频缩略图成功")
+            } catch {
+                print("❌ 生成视频缩略图失败: \(error.localizedDescription)")
+            }
+        } else {
+            // 向后兼容旧版本
+            await generateThumbnailLegacy(imageGenerator: imageGenerator)
+        }
+    }
+    
+    // 兼容旧版本的缩略图生成方法
+    private func generateThumbnailLegacy(imageGenerator: AVAssetImageGenerator) async {
+        await withCheckedContinuation { continuation in
+            imageGenerator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, result, error in
+                if result == .succeeded, let image = image {
+                    let uiImage = UIImage(cgImage: image)
+                    DispatchQueue.main.async {
+                        self.videoThumbnail = Image(uiImage: uiImage)
+                    }
+                    print("✅ 生成视频缩略图成功")
+                } else if let error = error {
+                    print("❌ 生成视频缩略图失败: \(error.localizedDescription)")
+                }
+                continuation.resume()
+            }
         }
     }
     
@@ -287,19 +606,365 @@ struct ContentView: View {
     
     // 重置照片状态
     private func resetPhotoStates() {
-        // 清理临时视频文件
+        // 清理临时视频文件（Live Photo）
         if let videoURL = self.livePhotoVideoURL,
            videoURL.path.contains(FileManager.default.temporaryDirectory.path) {
             try? FileManager.default.removeItem(at: videoURL)
-            print("🗑️ 清理临时视频文件")
+            print("🗑️ 清理 Live Photo 临时视频文件")
         }
         
-        self.imageData = nil
-        self.selectedImage = nil
+        // 清理视频临时文件
+        if let videoURL = self.videoURL,
+           videoURL.path.contains(FileManager.default.temporaryDirectory.path) {
+            try? FileManager.default.removeItem(at: videoURL)
+            print("🗑️ 清理视频临时文件")
+        }
+        
+        // 重置所有状态
+                    self.imageData = nil
+                    self.selectedImage = nil
         self.livePhoto = nil
         self.isLivePhoto = false
         self.livePhotoVideoURL = nil
         self.livePhotoImageData = nil
+        self.isVideo = false
+        self.videoURL = nil
+        self.videoThumbnail = nil
+        self.videoDuration = 0
+    }
+    
+    // MARK: - 批量上传功能
+    
+    // 批量加载媒体
+    private func loadBatchMedia() async {
+        mediaItems.removeAll()
+        
+        for photoItem in selectedPhotoItems {
+            // 尝试加载为视频
+            if let movie = try? await photoItem.loadTransferable(type: VideoTransferable.self) {
+                let asset = AVURLAsset(url: movie.url)
+                var duration: Double = 0
+                var thumbnail: Image?
+                
+                // 获取时长
+                if let dur = try? await asset.load(.duration) {
+                    duration = CMTimeGetSeconds(dur)
+                }
+                
+                // 生成缩略图
+                let imageGenerator = AVAssetImageGenerator(asset: asset)
+                imageGenerator.appliesPreferredTrackTransform = true
+                
+                if #available(iOS 16.0, *) {
+                    if let (cgImage, _) = try? await imageGenerator.image(at: .zero) {
+                        thumbnail = Image(uiImage: UIImage(cgImage: cgImage))
+                    }
+                }
+                
+                let item = MediaItem(
+                    type: .video,
+                    thumbnail: thumbnail,
+                    url: movie.url,
+                    duration: duration
+                )
+                mediaItems.append(item)
+                print("✅ 加载视频: \(duration)秒")
+                
+            } else if let livePhoto = try? await photoItem.loadTransferable(type: PHLivePhoto.self) {
+                // Live Photo - 需要提取图片和视频资源
+                var imageData: Data?
+                var videoURL: URL?
+                var thumbnail: Image?
+                
+                // 获取 PHAsset
+                if let assetIdentifier = photoItem.itemIdentifier {
+                    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
+                    if let asset = fetchResult.firstObject {
+                        // 提取图片资源
+                        let imageManager = PHImageManager.default()
+                        let imageOptions = PHImageRequestOptions()
+                        imageOptions.isSynchronous = true
+                        imageOptions.deliveryMode = .highQualityFormat
+                        imageOptions.isNetworkAccessAllowed = true
+                        
+                        imageManager.requestImageDataAndOrientation(for: asset, options: imageOptions) { data, _, _, _ in
+                            imageData = data
+                            if let data = data, let uiImage = UIImage(data: data) {
+                                thumbnail = Image(uiImage: uiImage)
+                            }
+                        }
+                        
+                        // 提取视频资源 - 使用 continuation 代替信号量
+                        videoURL = await withCheckedContinuation { continuation in
+                            let videoOptions = PHVideoRequestOptions()
+                            videoOptions.isNetworkAccessAllowed = true
+                            videoOptions.deliveryMode = .highQualityFormat
+                            
+                            imageManager.requestAVAsset(forVideo: asset, options: videoOptions) { avAsset, _, _ in
+                                if let urlAsset = avAsset as? AVURLAsset {
+                                    continuation.resume(returning: urlAsset.url)
+                                } else {
+                                    continuation.resume(returning: nil)
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                // 如果没有通过 asset identifier 获取到，尝试从 PHAssetResource 获取
+                if imageData == nil || videoURL == nil {
+                    let resources = PHAssetResource.assetResources(for: livePhoto)
+                    
+                    for resource in resources {
+                        if resource.type == .photo && imageData == nil {
+                            let tempImageURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("batch_livephoto_image_\(UUID().uuidString).heic")
+                            
+                            // 使用 continuation 代替信号量
+                            let result: (data: Data?, thumbnail: Image?)? = await withCheckedContinuation { continuation in
+                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: nil) { error in
+                                    if error == nil, let data = try? Data(contentsOf: tempImageURL) {
+                                        let thumb = UIImage(data: data).map { Image(uiImage: $0) }
+                                        continuation.resume(returning: (data, thumb))
+                                    } else {
+                                        continuation.resume(returning: nil)
+                                    }
+                                    try? FileManager.default.removeItem(at: tempImageURL)
+                                }
+                            }
+                            
+                            if let result = result {
+                                imageData = result.data
+                                thumbnail = result.thumbnail
+                            }
+                            
+                        } else if resource.type == .pairedVideo && videoURL == nil {
+                            let tempVideoURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("batch_livephoto_video_\(UUID().uuidString).mov")
+                            
+                            // 使用 continuation 代替信号量
+                            videoURL = await withCheckedContinuation { continuation in
+                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: nil) { error in
+                                    if error == nil {
+                                        continuation.resume(returning: tempVideoURL)
+                                    } else {
+                                        continuation.resume(returning: nil)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                let item = MediaItem(
+                    type: .livePhoto,
+                    thumbnail: thumbnail,
+                    livePhotoImageData: imageData,
+                    livePhotoVideoURL: videoURL
+                )
+                mediaItems.append(item)
+                print("✅ 加载 Live Photo: 图片=\(imageData?.count ?? 0)字节, 视频=\(videoURL != nil)")
+                
+            } else if let data = try? await photoItem.loadTransferable(type: Data.self) {
+                // 普通图片
+                var thumbnail: Image?
+                if let uiImage = UIImage(data: data) {
+                    thumbnail = Image(uiImage: uiImage)
+                }
+                
+                let item = MediaItem(
+                    type: .image,
+                    thumbnail: thumbnail,
+                    data: data
+                )
+                mediaItems.append(item)
+                print("✅ 加载图片: \(data.count) 字节")
+            }
+        }
+        
+        print("📦 批量加载完成，共 \(mediaItems.count) 个文件")
+    }
+    
+    // 批量上传
+    private func batchUpload() async {
+        isUploading = true
+        uploadedCount = 0
+        totalCount = mediaItems.count
+        
+        for index in mediaItems.indices {
+            mediaItems[index].uploadStatus = .uploading
+            
+            let item = mediaItems[index]
+            
+            do {
+                switch item.type {
+                case .image:
+                    if let data = item.data {
+                        try await uploadSingleImage(data: data)
+                        mediaItems[index].uploadStatus = .success
+                    }
+                    
+                case .video:
+                    if let url = item.url {
+                        try await uploadSingleVideo(url: url)
+                        mediaItems[index].uploadStatus = .success
+                    }
+                    
+                case .livePhoto:
+                    // Live Photo 需要上传图片和视频两部分
+                    if let imageData = item.livePhotoImageData,
+                       let videoURL = item.livePhotoVideoURL {
+                        try await uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL)
+                        mediaItems[index].uploadStatus = .success
+                    } else {
+                        throw NSError(domain: "LivePhotoUpload", code: -1, 
+                                    userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
+                    }
+                }
+                
+                uploadedCount += 1
+                print("✅ 上传成功 (\(uploadedCount)/\(totalCount))")
+                
+            } catch {
+                mediaItems[index].uploadStatus = .failed(error.localizedDescription)
+                uploadedCount += 1
+                print("❌ 上传失败: \(error.localizedDescription)")
+            }
+            
+            // 更新进度
+            mediaItems[index].uploadProgress = 1.0
+        }
+        
+        isUploading = false
+        print("🎉 批量上传完成！")
+        
+        // 清理批量上传的临时 Live Photo 视频文件
+        cleanupBatchTempFiles()
+    }
+    
+    // 清理批量上传的临时文件
+    private func cleanupBatchTempFiles() {
+        for item in mediaItems where item.type == .livePhoto {
+            if let videoURL = item.livePhotoVideoURL,
+               videoURL.path.contains(FileManager.default.temporaryDirectory.path) {
+                try? FileManager.default.removeItem(at: videoURL)
+                print("🗑️ 清理 Live Photo 临时视频文件: \(videoURL.lastPathComponent)")
+            }
+        }
+    }
+    
+    // 上传单个图片（返回结果）
+    private func uploadSingleImage(data: Data) async throws {
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: serverURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"image.jpg\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/jpeg\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+        
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+    
+    // 上传单个视频（返回结果）
+    private func uploadSingleVideo(url: URL) async throws {
+        guard let videoData = try? Data(contentsOf: url) else {
+            throw URLError(.cannotLoadFromNetwork)
+        }
+        
+        let fileExtension = url.pathExtension.lowercased()
+        let contentType: String
+        let filename: String
+        
+        switch fileExtension {
+        case "mov":
+            contentType = "video/quicktime"
+            filename = "video.mov"
+        case "mp4":
+            contentType = "video/mp4"
+            filename = "video.mp4"
+        case "m4v":
+            contentType = "video/x-m4v"
+            filename = "video.m4v"
+        default:
+            contentType = "video/quicktime"
+            filename = "video.\(fileExtension)"
+        }
+        
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: videoUploadURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(contentType)\r\n\r\n".data(using: .utf8)!)
+        body.append(videoData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+        
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+    
+    // 上传单个 Live Photo（图片 + 视频）
+    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL) async throws {
+        guard let videoData = try? Data(contentsOf: videoURL) else {
+            throw URLError(.cannotLoadFromNetwork)
+        }
+        
+        print("📤 上传 Live Photo: 图片=\(imageData.count)字节, 视频=\(videoData.count)字节")
+        
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: livePhotoUploadURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        
+        // 添加图片部分
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"image\"; filename=\"livephoto.heic\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/heic\r\n\r\n".data(using: .utf8)!)
+        body.append(imageData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加视频部分
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"video\"; filename=\"livephoto.mov\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
+        body.append(videoData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加 Live Photo 标记
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"type\"\r\n\r\n".data(using: .utf8)!)
+        body.append("livephoto\r\n".data(using: .utf8)!)
+        
+        // 添加结束边界
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+        
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        
+        print("✅ Live Photo 上传成功")
     }
     
     // 异步上传图片函数
@@ -323,7 +988,8 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        request.httpBody = body
+        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
+        // 数据通过 from: 参数传递
         
         do {
             let (data, response) = try await URLSession.shared.upload(for: request, from: body)
@@ -341,6 +1007,209 @@ struct ContentView: View {
         } catch {
             print("上传失败: \(error.localizedDescription)")
             uploadStatus = "上传失败: \(error.localizedDescription)"
+        }
+    }
+    
+    // 上传 Live Photo 的视频部分（动图）
+    private func uploadLivePhotoVideo() async {
+        guard let videoURL = livePhotoVideoURL else {
+            uploadStatus = "❌ 没有可用的视频文件"
+            return
+        }
+        
+        // 读取视频文件数据
+        guard let videoData = try? Data(contentsOf: videoURL) else {
+            uploadStatus = "❌ 无法读取视频文件"
+            return
+        }
+        
+        print("📤 准备上传视频，大小: \(videoData.count) 字节")
+        
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: videoUploadURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        
+        // 添加 multipart/form-data 的头部
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"livephoto.mov\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
+        
+        // 添加视频数据
+        body.append(videoData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加结束边界
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
+        // 数据通过 from: 参数传递
+        
+        do {
+            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                let error = String(data: data, encoding: .utf8) ?? "未知错误"
+                throw URLError(.badServerResponse, userInfo: ["message": error])
+            }
+            
+            // 解析服务器响应
+            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
+            print("✅ 视频上传成功，服务器响应: \(responseString)")
+            uploadStatus = "✅ 动图上传成功！"
+        } catch {
+            print("❌ 视频上传失败: \(error.localizedDescription)")
+            uploadStatus = "❌ 动图上传失败: \(error.localizedDescription)"
+        }
+    }
+    
+    // 上传完整的 Live Photo（图片 + 视频）
+    private func uploadCompleteLivePhoto() async {
+        guard let imageData = self.imageData,
+              let videoURL = self.livePhotoVideoURL else {
+            uploadStatus = "❌ 缺少必要的文件"
+            return
+        }
+        
+        // 读取视频文件数据
+        guard let videoData = try? Data(contentsOf: videoURL) else {
+            uploadStatus = "❌ 无法读取视频文件"
+            return
+        }
+        
+        print("📤 准备上传完整Live Photo")
+        print("   图片大小: \(imageData.count) 字节")
+        print("   视频大小: \(videoData.count) 字节")
+        
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: livePhotoUploadURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        
+        // 添加图片部分
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"image\"; filename=\"livephoto.heic\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: image/heic\r\n\r\n".data(using: .utf8)!)
+        body.append(imageData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加视频部分
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"video\"; filename=\"livephoto.mov\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
+        body.append(videoData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加 Live Photo 标记
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"type\"\r\n\r\n".data(using: .utf8)!)
+        body.append("livephoto\r\n".data(using: .utf8)!)
+        
+        // 添加结束边界
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
+        // 数据通过 from: 参数传递
+        
+        do {
+            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                let error = String(data: data, encoding: .utf8) ?? "未知错误"
+                throw URLError(.badServerResponse, userInfo: ["message": error])
+            }
+            
+            // 解析服务器响应
+            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
+            print("✅ 完整Live Photo上传成功，服务器响应: \(responseString)")
+            uploadStatus = "✅ 完整Live Photo上传成功！"
+        } catch {
+            print("❌ Live Photo上传失败: \(error.localizedDescription)")
+            uploadStatus = "❌ Live Photo上传失败: \(error.localizedDescription)"
+        }
+    }
+    
+    // 上传视频
+    private func uploadVideo() async {
+        guard let videoURL = self.videoURL else {
+            uploadStatus = "❌ 没有可用的视频文件"
+            return
+        }
+        
+        // 读取视频文件数据
+        guard let videoData = try? Data(contentsOf: videoURL) else {
+            uploadStatus = "❌ 无法读取视频文件"
+            return
+        }
+        
+        print("📤 准备上传视频")
+        print("   视频大小: \(videoData.count) 字节")
+        print("   视频时长: \(String(format: "%.1f", videoDuration))秒")
+        
+        // 获取视频文件扩展名
+        let fileExtension = videoURL.pathExtension.lowercased()
+        let contentType: String
+        let filename: String
+        
+        switch fileExtension {
+        case "mov":
+            contentType = "video/quicktime"
+            filename = "video.mov"
+        case "mp4":
+            contentType = "video/mp4"
+            filename = "video.mp4"
+        case "m4v":
+            contentType = "video/x-m4v"
+            filename = "video.m4v"
+        default:
+            contentType = "video/quicktime"
+            filename = "video.\(fileExtension)"
+        }
+        
+        let boundary = UUID().uuidString
+        var request = URLRequest(url: videoUploadURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        
+        var body = Data()
+        
+        // 添加 multipart/form-data 的头部
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(contentType)\r\n\r\n".data(using: .utf8)!)
+        
+        // 添加视频数据
+        body.append(videoData)
+        body.append("\r\n".data(using: .utf8)!)
+        
+        // 添加结束边界
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        
+        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
+        // 数据通过 from: 参数传递
+        
+        do {
+            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                let error = String(data: data, encoding: .utf8) ?? "未知错误"
+                throw URLError(.badServerResponse, userInfo: ["message": error])
+            }
+            
+            // 解析服务器响应
+            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
+            print("✅ 视频上传成功，服务器响应: \(responseString)")
+            uploadStatus = "✅ 视频上传成功！"
+        } catch {
+            print("❌ 视频上传失败: \(error.localizedDescription)")
+            uploadStatus = "❌ 视频上传失败: \(error.localizedDescription)"
         }
     }
 }
@@ -363,5 +1232,182 @@ struct LivePhotoView: UIViewRepresentable {
     
     func updateUIView(_ uiView: PHLivePhotoView, context: Context) {
         uiView.livePhoto = livePhoto
+    }
+}
+
+// MARK: - VideoPlayerView
+// 使用 AVPlayer 播放视频
+struct VideoPlayerView: UIViewControllerRepresentable {
+    let url: URL
+    
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        controller.player = player
+        controller.showsPlaybackControls = true
+        
+        // 自动循环播放
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem,
+            queue: .main
+        ) { _ in
+            player.seek(to: .zero)
+            player.play()
+        }
+        
+        return controller
+    }
+    
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        // 不需要更新
+    }
+}
+
+// MARK: - VideoTransferable
+// 用于从 PhotosPicker 加载视频
+struct VideoTransferable: Transferable {
+    let url: URL
+    
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { video in
+            SentTransferredFile(video.url)
+        } importing: { received in
+            // 将接收到的文件复制到临时目录
+            let fileName = received.file.lastPathComponent
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("video_\(UUID().uuidString)_\(fileName)")
+            
+            try FileManager.default.copyItem(at: received.file, to: tempURL)
+            return Self(url: tempURL)
+        }
+    }
+}
+
+// MARK: - MediaItemRow
+// 显示单个媒体项的行视图
+struct MediaItemRow: View {
+    let item: MediaItem
+    let index: Int
+    let onDelete: () -> Void
+    
+    var body: some View {
+        HStack(spacing: 12) {
+            // 缩略图
+            Group {
+                if let thumbnail = item.thumbnail {
+                    thumbnail
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 60, height: 60)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.gray.opacity(0.3))
+                        .frame(width: 60, height: 60)
+                        .overlay(
+                            Image(systemName: item.type == .livePhoto ? "livephoto" : "photo")
+                                .foregroundColor(.white)
+                        )
+                }
+            }
+            
+            // 信息
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    // 类型图标
+                    Image(systemName: typeIcon)
+                        .foregroundColor(typeColor)
+                    
+                    Text(typeText)
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                    
+                    Spacer()
+                }
+                
+                // 时长（如果是视频）
+                if let duration = item.duration {
+                    Text("时长: \(String(format: "%.1f", duration))秒")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                
+                // 状态
+                statusView
+            }
+            
+            // 删除按钮
+            if item.uploadStatus == .pending {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.red)
+                        .imageScale(.large)
+                }
+            }
+        }
+        .padding()
+        .background(Color.gray.opacity(0.1))
+        .cornerRadius(10)
+    }
+    
+    private var typeIcon: String {
+        switch item.type {
+        case .image: return "photo"
+        case .livePhoto: return "livephoto"
+        case .video: return "video"
+        }
+    }
+    
+    private var typeColor: Color {
+        switch item.type {
+        case .image: return .blue
+        case .livePhoto: return .purple
+        case .video: return .orange
+        }
+    }
+    
+    private var typeText: String {
+        switch item.type {
+        case .image: return "图片"
+        case .livePhoto: return "Live Photo"
+        case .video: return "视频"
+        }
+    }
+    
+    @ViewBuilder
+    private var statusView: some View {
+        switch item.uploadStatus {
+        case .pending:
+            Label("等待上传", systemImage: "clock")
+                .font(.caption)
+                .foregroundColor(.orange)
+            
+        case .uploading:
+            HStack {
+                ProgressView()
+                    .scaleEffect(0.8)
+                Text("上传中...")
+                    .font(.caption)
+            }
+            .foregroundColor(.blue)
+            
+        case .success:
+            Label("上传成功", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundColor(.green)
+            
+        case .failed(let error):
+            VStack(alignment: .leading, spacing: 2) {
+                Label("上传失败", systemImage: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.red)
+                
+                Text(error)
+                    .font(.caption2)
+                    .foregroundColor(.red.opacity(0.8))
+                    .lineLimit(2)
+            }
+        }
     }
 }

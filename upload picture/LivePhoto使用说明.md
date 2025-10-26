@@ -18,7 +18,26 @@
 - ✅ 提取视频资源（MOV 格式）
 - ✅ 在控制台打印资源信息
 
-### 3. 资源提取（多重备用方案）
+### 3. 上传功能（三种模式）
+
+#### 模式 1: 上传图片
+- 上传静态图片或 Live Photo 的图片部分
+- 格式：JPEG/HEIC
+- 字段名：`file`
+
+#### 模式 2: 上传动图 ⭐
+- 仅上传 Live Photo 的视频部分
+- 格式：MOV (QuickTime)
+- 字段名：`file`
+- 服务器可以将其转换为 GIF 或其他格式
+
+#### 模式 3: 上传完整 Live Photo
+- 同时上传图片和视频
+- 图片字段名：`image`
+- 视频字段名：`video`
+- 类型标记：`type=livephoto`
+
+### 4. 资源提取（多重备用方案）
 Live Photo 包含两个主要资源：
 - **图片资源**: 存储在 `livePhotoImageData` 中，可用于上传
 - **视频资源**: URL 存储在 `livePhotoVideoURL` 中（临时文件）
