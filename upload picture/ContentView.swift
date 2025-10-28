@@ -4,6 +4,25 @@ import Photos // 导入 Photos 框架用于处理 Live Photo
 import AVFoundation // 导入 AVFoundation 用于处理视频
 import AVKit // 导入 AVKit 用于视频播放
 
+// MARK: - 上传进度代理
+class UploadDelegate: NSObject, URLSessionTaskDelegate {
+    var progressHandler: ((Double, Int64, Int64, Double) -> Void)?
+    var startTime: Date?
+    
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        if startTime == nil {
+            startTime = Date()
+        }
+        
+        let progress = Double(totalBytesSent) / Double(totalBytesExpectedToSend)
+        let elapsedTime = Date().timeIntervalSince(startTime ?? Date())
+        
+        DispatchQueue.main.async {
+            self.progressHandler?(progress, totalBytesSent, totalBytesExpectedToSend, elapsedTime)
+        }
+    }
+}
+
 // MARK: - MediaItem 数据模型
 struct MediaItem: Identifiable {
     let id = UUID()
@@ -18,6 +37,13 @@ struct MediaItem: Identifiable {
     // Live Photo 相关数据
     var livePhotoImageData: Data?
     var livePhotoVideoURL: URL?
+    
+    // 上传进度详情
+    var uploadSpeed: String = ""
+    var uploadedSize: String = ""
+    var totalSize: String = ""
+    var estimatedTimeRemaining: String = ""
+    var elapsedTime: String = ""
     
     enum MediaType {
         case image
@@ -64,6 +90,14 @@ struct ContentView: View {
     @State private var videoURL: URL?
     @State private var videoThumbnail: Image?
     @State private var videoDuration: Double = 0
+    
+    // 上传进度相关状态
+    @State private var uploadProgress: Double = 0
+    @State private var uploadSpeed: String = ""
+    @State private var uploadedSize: String = ""
+    @State private var totalSize: String = ""
+    @State private var estimatedTimeRemaining: String = ""
+    @State private var elapsedTime: String = ""
     
     // 批量上传相关状态
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -185,9 +219,9 @@ struct ContentView: View {
                     }
                 } else {
                     uploadStatus = "请先选择一张图片"
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .buttonStyle(.borderedProminent)
                         .disabled(imageData == nil)
                         
                         // 如果是 Live Photo，显示上传动图按钮
@@ -222,6 +256,45 @@ struct ContentView: View {
             Text(uploadStatus)
                 .padding()
                 .multilineTextAlignment(.center)
+            
+            // 上传进度显示
+            if uploadProgress > 0 && uploadProgress < 1 {
+                VStack(spacing: 8) {
+                    ProgressView(value: uploadProgress)
+                        .progressViewStyle(LinearProgressViewStyle())
+                        .padding(.horizontal)
+                    
+                    HStack {
+                        Text("进度: \(Int(uploadProgress * 100))%")
+                            .font(.caption)
+                        Spacer()
+                        Text("\(uploadedSize) / \(totalSize)")
+                            .font(.caption)
+                    }
+                    .padding(.horizontal)
+                    
+                    HStack {
+                        Text("速度: \(uploadSpeed)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text("已用时间: \(elapsedTime)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal)
+                    
+                    if !estimatedTimeRemaining.isEmpty {
+                        Text("预计剩余: \(estimatedTimeRemaining)")
+                            .font(.caption2)
+                            .foregroundColor(.blue)
+                    }
+        }
+        .padding()
+                .background(Color.gray.opacity(0.1))
+                .cornerRadius(10)
+                .padding(.horizontal)
+            }
         }
         // 当 selectedPhotoItem 发生变化时，异步加载 Data 和 Image
         .onChange(of: selectedPhotoItem) {
@@ -368,14 +441,14 @@ struct ContentView: View {
             self.livePhoto = nil
             self.imageData = data
             
-            if let uiImage = UIImage(data: data) {
-                self.selectedImage = Image(uiImage: uiImage)
+                    if let uiImage = UIImage(data: data) {
+                        self.selectedImage = Image(uiImage: uiImage)
                 print("✅ 成功加载普通照片")
-            } else {
+                    } else {
                 print("❌ 无法将 Data 转换为 UIImage")
                         self.selectedImage = nil
-            }
-        } else {
+                    }
+                } else {
             print("❌ 加载媒体失败")
             resetPhotoStates()
         }
@@ -806,7 +879,14 @@ struct ContentView: View {
                     
                 case .video:
                     if let url = item.url {
-                        try await uploadSingleVideo(url: url)
+                        try await uploadSingleVideo(url: url) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                            self.mediaItems[index].uploadProgress = progress
+                            self.mediaItems[index].uploadSpeed = speed
+                            self.mediaItems[index].uploadedSize = uploadedSize
+                            self.mediaItems[index].totalSize = totalSize
+                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                            self.mediaItems[index].elapsedTime = elapsedTime
+                        }
                         mediaItems[index].uploadStatus = .success
                     }
                     
@@ -876,7 +956,7 @@ struct ContentView: View {
     }
     
     // 上传单个视频（返回结果）
-    private func uploadSingleVideo(url: URL) async throws {
+    private func uploadSingleVideo(url: URL, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         guard let videoData = try? Data(contentsOf: url) else {
             throw URLError(.cannotLoadFromNetwork)
         }
@@ -912,11 +992,44 @@ struct ContentView: View {
         body.append(videoData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
         
-        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
+        // 如果提供了进度回调，使用自定义 session
+        if let progressHandler = progressHandler {
+            let delegate = UploadDelegate()
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            
+            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+                let uploadedSize = self.formatBytes(bytesSent)
+                let totalSize = self.formatBytes(totalBytes)
+                let elapsedTime = self.formatTimeInterval(elapsed)
+                
+                var speed = ""
+                var estimatedTime = ""
+                if elapsed > 0 {
+                    let speedValue = Double(bytesSent) / elapsed
+                    speed = "\(self.formatBytes(Int64(speedValue)))/s"
+                    
+                    let remainingBytes = totalBytes - bytesSent
+                    let remainingTime = Double(remainingBytes) / speedValue
+                    estimatedTime = self.formatTimeInterval(remainingTime)
+                }
+                
+                progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
+            }
+            
+            let (responseData, response) = try await session.upload(for: request, from: body)
+            session.finishTasksAndInvalidate()
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+        } else {
+            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
         }
     }
     
@@ -1135,6 +1248,29 @@ struct ContentView: View {
         }
     }
     
+    // 格式化字节大小
+    private func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
+    }
+    
+    // 格式化时间间隔
+    private func formatTimeInterval(_ interval: TimeInterval) -> String {
+        let hours = Int(interval) / 3600
+        let minutes = Int(interval) / 60 % 60
+        let seconds = Int(interval) % 60
+        
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        } else if minutes > 0 {
+            return String(format: "%d:%02d", minutes, seconds)
+        } else {
+            return String(format: "%ds", seconds)
+        }
+    }
+    
     // 上传视频
     private func uploadVideo() async {
         guard let videoURL = self.videoURL else {
@@ -1191,11 +1327,42 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
-        // 数据通过 from: 参数传递
+        // 创建带进度跟踪的 URLSession
+        let delegate = UploadDelegate()
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        
+        // 重置进度状态
+        uploadProgress = 0
+        uploadSpeed = ""
+        uploadedSize = ""
+        totalSize = formatBytes(Int64(body.count))
+        estimatedTimeRemaining = ""
+        elapsedTime = ""
+        
+        // 设置进度回调
+        delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+            self.uploadProgress = progress
+            self.uploadedSize = self.formatBytes(bytesSent)
+            self.totalSize = self.formatBytes(totalBytes)
+            self.elapsedTime = self.formatTimeInterval(elapsed)
+            
+            // 计算上传速度
+            if elapsed > 0 {
+                let speed = Double(bytesSent) / elapsed
+                self.uploadSpeed = "\(self.formatBytes(Int64(speed)))/s"
+                
+                // 计算预计剩余时间
+                let remainingBytes = totalBytes - bytesSent
+                let remainingTime = Double(remainingBytes) / speed
+                self.estimatedTimeRemaining = self.formatTimeInterval(remainingTime)
+            }
+        }
         
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            let (data, response) = try await session.upload(for: request, from: body)
+            
+            // 上传完成，清理进度
+            uploadProgress = 1.0
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
@@ -1207,10 +1374,18 @@ struct ContentView: View {
             let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
             print("✅ 视频上传成功，服务器响应: \(responseString)")
             uploadStatus = "✅ 视频上传成功！"
+            
+            // 2秒后隐藏进度条
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self.uploadProgress = 0
+            }
         } catch {
             print("❌ 视频上传失败: \(error.localizedDescription)")
             uploadStatus = "❌ 视频上传失败: \(error.localizedDescription)"
+            uploadProgress = 0
         }
+        
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -1384,13 +1559,56 @@ struct MediaItemRow: View {
                 .foregroundColor(.orange)
             
         case .uploading:
-            HStack {
-                ProgressView()
-                    .scaleEffect(0.8)
-                Text("上传中...")
-                    .font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    Text("上传中...")
+                        .font(.caption)
+                }
+                .foregroundColor(.blue)
+                
+                // 如果有进度信息，显示详细进度
+                if item.uploadProgress > 0 {
+                    // 进度条
+                    ProgressView(value: item.uploadProgress)
+                        .progressViewStyle(LinearProgressViewStyle())
+                    
+                    // 进度百分比和大小
+                    HStack {
+                        Text("\(Int(item.uploadProgress * 100))%")
+                            .font(.caption2)
+                        Spacer()
+                        if !item.uploadedSize.isEmpty && !item.totalSize.isEmpty {
+                            Text("\(item.uploadedSize) / \(item.totalSize)")
+                                .font(.caption2)
+                        }
+                    }
+                    .foregroundColor(.secondary)
+                    
+                    // 速度和时间
+                    HStack {
+                        if !item.uploadSpeed.isEmpty {
+                            Text("速度: \(item.uploadSpeed)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if !item.elapsedTime.isEmpty {
+                            Text("已用: \(item.elapsedTime)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
+                    // 预计剩余时间
+                    if !item.estimatedTimeRemaining.isEmpty {
+                        Text("预计剩余: \(item.estimatedTimeRemaining)")
+                            .font(.caption2)
+                            .foregroundColor(.blue)
+                    }
+                }
             }
-            .foregroundColor(.blue)
             
         case .success:
             Label("上传成功", systemImage: "checkmark.circle.fill")
