@@ -4,6 +4,34 @@ import Photos // 导入 Photos 框架用于处理 Live Photo
 import AVFoundation // 导入 AVFoundation 用于处理视频
 import AVKit // 导入 AVKit 用于视频播放
 
+// MARK: - 异步信号量（控制并发数）
+actor AsyncSemaphore {
+    private var count: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    
+    init(value: Int) {
+        self.count = value
+    }
+    
+    func wait() async {
+        count -= 1
+        if count >= 0 {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+    
+    func signal() {
+        count += 1
+        if !waiters.isEmpty {
+            let continuation = waiters.removeFirst()
+            continuation.resume()
+        }
+    }
+}
+
 // MARK: - 上传进度代理
 class UploadDelegate: NSObject, URLSessionTaskDelegate {
     var progressHandler: ((Double, Int64, Int64, Double) -> Void)?
@@ -99,6 +127,10 @@ struct ContentView: View {
     @State private var estimatedTimeRemaining: String = ""
     @State private var elapsedTime: String = ""
     
+    // iCloud 下载相关状态
+    @State private var isDownloadingFromiCloud: Bool = false
+    @State private var iCloudDownloadProgress: Double = 0
+    
     // 批量上传相关状态
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var mediaItems: [MediaItem] = []
@@ -106,6 +138,9 @@ struct ContentView: View {
     @State private var isUploading: Bool = false
     @State private var uploadedCount: Int = 0
     @State private var totalCount: Int = 0
+    
+    // 并发控制
+    @State private var maxConcurrentUploads: Int = 3  // 最大并发上传数，可调整
     
     // 替换为您的服务器上传接口URL
     private let serverURL = URL(string: "http://192.168.18.208:8082/image/upload")!
@@ -257,6 +292,33 @@ struct ContentView: View {
                 .padding()
                 .multilineTextAlignment(.center)
             
+            // iCloud 下载进度显示
+            if isDownloadingFromiCloud {
+                VStack(spacing: 8) {
+                    HStack {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("正在从 iCloud 下载...")
+                            .font(.caption)
+                            .foregroundColor(.blue)
+                    }
+                    
+                    if iCloudDownloadProgress > 0 {
+                        ProgressView(value: iCloudDownloadProgress)
+                            .progressViewStyle(LinearProgressViewStyle())
+                            .padding(.horizontal)
+                        
+                        Text("下载进度: \(Int(iCloudDownloadProgress * 100))%")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding()
+                .background(Color.blue.opacity(0.1))
+                .cornerRadius(10)
+                .padding(.horizontal)
+            }
+            
             // 上传进度显示
             if uploadProgress > 0 && uploadProgress < 1 {
                 VStack(spacing: 8) {
@@ -345,6 +407,32 @@ struct ContentView: View {
                 }
                 .frame(maxHeight: 400)
                 
+                // 并发数控制
+                if !isUploading {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text("并发上传数:")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            
+                            Spacer()
+                            
+                            Stepper("\(maxConcurrentUploads) 个", value: $maxConcurrentUploads, in: 1...5)
+                                .font(.subheadline)
+                        }
+                        
+                        Text("同时上传 \(maxConcurrentUploads) 个文件，数值越大速度越快但占用资源越多")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color.gray.opacity(0.1))
+                    .cornerRadius(8)
+                    .padding(.horizontal)
+                }
+                
                 // 批量上传按钮
                 VStack(spacing: 10) {
                     if isUploading {
@@ -355,6 +443,10 @@ struct ContentView: View {
                             Text("\(uploadedCount) / \(totalCount) 已上传")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
+                            
+                            Text("并发数: \(maxConcurrentUploads)")
+                                .font(.caption2)
+                                .foregroundColor(.blue)
                         }
                         .padding()
                     } else {
@@ -549,16 +641,39 @@ struct ContentView: View {
         imageOptions.deliveryMode = .highQualityFormat
         imageOptions.isNetworkAccessAllowed = true
         
-        imageManager.requestImageDataAndOrientation(for: asset, options: imageOptions) { data, _, _, _ in
-            if let data = data {
-                self.livePhotoImageData = data
-                if let uiImage = UIImage(data: data) {
-                    self.selectedImage = Image(uiImage: uiImage)
+        // 添加 iCloud 下载进度监听
+        imageOptions.progressHandler = { progress, error, stop, info in
+            DispatchQueue.main.async {
+                if progress > 0 && progress < 1 {
+                    self.isDownloadingFromiCloud = true
+                    self.iCloudDownloadProgress = progress
+                    print("📥 从 iCloud 下载图片中... \(Int(progress * 100))%")
+                } else if progress >= 1 {
+                    self.isDownloadingFromiCloud = false
+                    print("✅ iCloud 图片下载完成")
                 }
-                self.imageData = data
-                print("✅ 提取 Live Photo 图片资源成功，大小: \(data.count) 字节")
-            } else {
-                print("⚠️ 通过 Asset 方式提取图片失败，尝试其他方式")
+                
+                if let error = error {
+                    print("❌ iCloud 下载失败: \(error.localizedDescription)")
+                    self.isDownloadingFromiCloud = false
+                }
+            }
+        }
+        
+        imageManager.requestImageDataAndOrientation(for: asset, options: imageOptions) { data, _, _, _ in
+            DispatchQueue.main.async {
+                self.isDownloadingFromiCloud = false
+                
+                if let data = data {
+                    self.livePhotoImageData = data
+                    if let uiImage = UIImage(data: data) {
+                        self.selectedImage = Image(uiImage: uiImage)
+                    }
+                    self.imageData = data
+                    print("✅ 提取 Live Photo 图片资源成功，大小: \(data.count) 字节")
+                } else {
+                    print("⚠️ 通过 Asset 方式提取图片失败，尝试其他方式")
+                }
             }
         }
         
@@ -566,6 +681,25 @@ struct ContentView: View {
         let videoOptions = PHVideoRequestOptions()
         videoOptions.isNetworkAccessAllowed = true
         videoOptions.deliveryMode = .highQualityFormat
+        
+        // 添加视频 iCloud 下载进度监听
+        videoOptions.progressHandler = { progress, error, stop, info in
+            DispatchQueue.main.async {
+                if progress > 0 && progress < 1 {
+                    self.isDownloadingFromiCloud = true
+                    self.iCloudDownloadProgress = progress
+                    print("📥 从 iCloud 下载视频中... \(Int(progress * 100))%")
+                } else if progress >= 1 {
+                    self.isDownloadingFromiCloud = false
+                    print("✅ iCloud 视频下载完成")
+                }
+                
+                if let error = error {
+                    print("❌ iCloud 视频下载失败: \(error.localizedDescription)")
+                    self.isDownloadingFromiCloud = false
+                }
+            }
+        }
         
         imageManager.requestAVAsset(forVideo: asset, options: videoOptions) { avAsset, _, _ in
             if let urlAsset = avAsset as? AVURLAsset {
@@ -630,8 +764,25 @@ struct ContentView: View {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
         
+        // 添加 iCloud 下载进度监听
+        options.progressHandler = { progress in
+            DispatchQueue.main.async {
+                if progress > 0 && progress < 1 {
+                    self.isDownloadingFromiCloud = true
+                    self.iCloudDownloadProgress = progress
+                    print("📥 从 iCloud 下载 Live Photo 图片... \(Int(progress * 100))%")
+                } else if progress >= 1 {
+                    self.isDownloadingFromiCloud = false
+                    print("✅ iCloud 图片下载完成")
+                }
+            }
+        }
+        
         await withCheckedContinuation { continuation in
             PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: options) { error in
+                DispatchQueue.main.async {
+                    self.isDownloadingFromiCloud = false
+                }
                 if let error = error {
                     print("❌ 提取图片资源失败: \(error.localizedDescription)")
                 } else {
@@ -661,8 +812,25 @@ struct ContentView: View {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
         
+        // 添加 iCloud 下载进度监听
+        options.progressHandler = { progress in
+            DispatchQueue.main.async {
+                if progress > 0 && progress < 1 {
+                    self.isDownloadingFromiCloud = true
+                    self.iCloudDownloadProgress = progress
+                    print("📥 从 iCloud 下载 Live Photo 视频... \(Int(progress * 100))%")
+                } else if progress >= 1 {
+                    self.isDownloadingFromiCloud = false
+                    print("✅ iCloud 视频下载完成")
+                }
+            }
+        }
+        
         await withCheckedContinuation { continuation in
             PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: options) { error in
+                DispatchQueue.main.async {
+                    self.isDownloadingFromiCloud = false
+                }
                 if let error = error {
                     print("❌ 提取视频资源失败: \(error.localizedDescription)")
                 } else {
@@ -751,6 +919,7 @@ struct ContentView: View {
                 
                 // 获取 PHAsset
                 if let assetIdentifier = photoItem.itemIdentifier {
+                    print("🔍 批量加载: 使用 PHAsset 方式提取 Live Photo")
                     let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
                     if let asset = fetchResult.firstObject {
                         // 提取图片资源
@@ -759,6 +928,15 @@ struct ContentView: View {
                         imageOptions.isSynchronous = true
                         imageOptions.deliveryMode = .highQualityFormat
                         imageOptions.isNetworkAccessAllowed = true
+                        
+                        // 添加 iCloud 下载进度处理
+                        imageOptions.progressHandler = { progress, error, stop, info in
+                            DispatchQueue.main.async {
+                                if progress > 0 && progress < 1 {
+                                    print("📥 批量加载: 从 iCloud 下载图片 \(Int(progress * 100))%")
+                                }
+                            }
+                        }
                         
                         imageManager.requestImageDataAndOrientation(for: asset, options: imageOptions) { data, _, _, _ in
                             imageData = data
@@ -773,29 +951,58 @@ struct ContentView: View {
                             videoOptions.isNetworkAccessAllowed = true
                             videoOptions.deliveryMode = .highQualityFormat
                             
+                            // 添加 iCloud 下载进度处理
+                            videoOptions.progressHandler = { progress, error, stop, info in
+                                DispatchQueue.main.async {
+                                    if progress > 0 && progress < 1 {
+                                        print("📥 批量加载: 从 iCloud 下载视频 \(Int(progress * 100))%")
+                                    }
+                                }
+                            }
+                            
                             imageManager.requestAVAsset(forVideo: asset, options: videoOptions) { avAsset, _, _ in
                                 if let urlAsset = avAsset as? AVURLAsset {
+                                    print("✅ 批量加载: 通过 PHAsset 成功获取视频 URL")
                                     continuation.resume(returning: urlAsset.url)
                                 } else {
+                                    print("⚠️ 批量加载: 通过 PHAsset 获取视频失败")
                                     continuation.resume(returning: nil)
                                 }
                             }
                         }
+                    } else {
+                        print("⚠️ 批量加载: 无法从 fetchResult 获取 PHAsset")
                     }
+                } else {
+                    print("⚠️ 批量加载: itemIdentifier 为 nil，无法使用 PHAsset 方式")
                 }
                 
                 // 如果没有通过 asset identifier 获取到，尝试从 PHAssetResource 获取
+                print("🔍 批量加载: 检查是否需要降级 - imageData=\(imageData != nil), videoURL=\(videoURL != nil)")
                 if imageData == nil || videoURL == nil {
+                    print("⚠️ 批量加载: 降级使用 PHAssetResource 方式提取")
                     let resources = PHAssetResource.assetResources(for: livePhoto)
                     
                     for resource in resources {
                         if resource.type == .photo && imageData == nil {
+                            print("📸 批量加载: 使用 PHAssetResource 提取图片资源")
                             let tempImageURL = FileManager.default.temporaryDirectory
                                 .appendingPathComponent("batch_livephoto_image_\(UUID().uuidString).heic")
                             
+                            // 创建 PHAssetResourceRequestOptions 以支持 iCloud 下载进度
+                            let resourceOptions = PHAssetResourceRequestOptions()
+                            resourceOptions.isNetworkAccessAllowed = true
+                            resourceOptions.progressHandler = { progress in
+                                DispatchQueue.main.async {
+                                    if progress > 0 && progress < 1 {
+                                        print("📥 批量加载 Live Photo 图片: 从 iCloud 下载 \(Int(progress * 100))%")
+                                    }
+                                }
+                            }
+                            
                             // 使用 continuation 代替信号量
                             let result: (data: Data?, thumbnail: Image?)? = await withCheckedContinuation { continuation in
-                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: nil) { error in
+                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: resourceOptions) { error in
                                     if error == nil, let data = try? Data(contentsOf: tempImageURL) {
                                         let thumb = UIImage(data: data).map { Image(uiImage: $0) }
                                         continuation.resume(returning: (data, thumb))
@@ -812,21 +1019,37 @@ struct ContentView: View {
                             }
                             
                         } else if resource.type == .pairedVideo && videoURL == nil {
+                            print("🎬 批量加载: 使用 PHAssetResource 提取视频资源")
                             let tempVideoURL = FileManager.default.temporaryDirectory
                                 .appendingPathComponent("batch_livephoto_video_\(UUID().uuidString).mov")
                             
+                            // 创建 PHAssetResourceRequestOptions 以支持 iCloud 下载进度
+                            let resourceOptions = PHAssetResourceRequestOptions()
+                            resourceOptions.isNetworkAccessAllowed = true
+                            resourceOptions.progressHandler = { progress in
+                                DispatchQueue.main.async {
+                                    if progress > 0 && progress < 1 {
+                                        print("📥 批量加载 Live Photo 视频: 从 iCloud 下载 \(Int(progress * 100))%")
+                                    }
+                                }
+                            }
+                            
                             // 使用 continuation 代替信号量
                             videoURL = await withCheckedContinuation { continuation in
-                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: nil) { error in
+                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: resourceOptions) { error in
                                     if error == nil {
+                                        print("✅ 批量加载: PHAssetResource 视频提取成功")
                                         continuation.resume(returning: tempVideoURL)
                                     } else {
+                                        print("❌ 批量加载: PHAssetResource 视频提取失败: \(error?.localizedDescription ?? "未知错误")")
                                         continuation.resume(returning: nil)
                                     }
                                 }
                             }
                         }
                     }
+                } else {
+                    print("✅ 批量加载: 无需降级，已成功获取 imageData 和 videoURL")
                 }
                 
                 let item = MediaItem(
@@ -858,65 +1081,100 @@ struct ContentView: View {
         print("📦 批量加载完成，共 \(mediaItems.count) 个文件")
     }
     
-    // 批量上传
+    // 批量上传（并发版本）
     private func batchUpload() async {
         isUploading = true
         uploadedCount = 0
         totalCount = mediaItems.count
         
-        for index in mediaItems.indices {
-            mediaItems[index].uploadStatus = .uploading
-            
-            let item = mediaItems[index]
-            
-            do {
-                switch item.type {
-                case .image:
-                    if let data = item.data {
-                        try await uploadSingleImage(data: data)
-                        mediaItems[index].uploadStatus = .success
+        print("🚀 开始批量上传，共 \(totalCount) 个文件，并发数: \(maxConcurrentUploads)")
+        
+        // 创建信号量控制并发数
+        let semaphore = AsyncSemaphore(value: maxConcurrentUploads)
+        
+        // 使用 TaskGroup 进行并发上传
+        await withTaskGroup(of: (Int, Result<Void, Error>).self) { group in
+            // 为每个文件添加上传任务
+            for index in mediaItems.indices {
+                let item = mediaItems[index]
+                
+                group.addTask {
+                    // 等待信号量（控制并发数）
+                    await semaphore.wait()
+                    
+                    // 更新状态为上传中
+                    await MainActor.run {
+                        self.mediaItems[index].uploadStatus = .uploading
+                        print("📤 开始上传第 \(index + 1) 个文件: \(item.type)")
                     }
                     
-                case .video:
-                    if let url = item.url {
-                        try await uploadSingleVideo(url: url) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
-                            self.mediaItems[index].uploadProgress = progress
-                            self.mediaItems[index].uploadSpeed = speed
-                            self.mediaItems[index].uploadedSize = uploadedSize
-                            self.mediaItems[index].totalSize = totalSize
-                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
-                            self.mediaItems[index].elapsedTime = elapsedTime
+                    // 执行上传
+                    let result: Result<Void, Error>
+                    do {
+                        switch item.type {
+                        case .image:
+                            if let data = item.data {
+                                try await self.uploadSingleImage(data: data)
+                            }
+                            
+                        case .video:
+                            if let url = item.url {
+                                try await self.uploadSingleVideo(url: url) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                    Task { @MainActor in
+                                        self.mediaItems[index].uploadProgress = progress
+                                        self.mediaItems[index].uploadSpeed = speed
+                                        self.mediaItems[index].uploadedSize = uploadedSize
+                                        self.mediaItems[index].totalSize = totalSize
+                                        self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                                        self.mediaItems[index].elapsedTime = elapsedTime
+                                    }
+                                }
+                            }
+                            
+                        case .livePhoto:
+                            if let imageData = item.livePhotoImageData,
+                               let videoURL = item.livePhotoVideoURL {
+                                try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL)
+                            } else {
+                                throw NSError(domain: "LivePhotoUpload", code: -1,
+                                            userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
+                            }
                         }
-                        mediaItems[index].uploadStatus = .success
+                        result = .success(())
+                    } catch {
+                        result = .failure(error)
                     }
                     
-                case .livePhoto:
-                    // Live Photo 需要上传图片和视频两部分
-                    if let imageData = item.livePhotoImageData,
-                       let videoURL = item.livePhotoVideoURL {
-                        try await uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL)
-                        mediaItems[index].uploadStatus = .success
-                    } else {
-                        throw NSError(domain: "LivePhotoUpload", code: -1, 
-                                    userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
-                    }
+                    // 释放信号量
+                    await semaphore.signal()
+                    
+                    return (index, result)
                 }
-                
-                uploadedCount += 1
-                print("✅ 上传成功 (\(uploadedCount)/\(totalCount))")
-                
-            } catch {
-                mediaItems[index].uploadStatus = .failed(error.localizedDescription)
-                uploadedCount += 1
-                print("❌ 上传失败: \(error.localizedDescription)")
             }
             
-            // 更新进度
-            mediaItems[index].uploadProgress = 1.0
+            // 收集上传结果
+            for await (index, result) in group {
+                await MainActor.run {
+                    switch result {
+                    case .success:
+                        self.mediaItems[index].uploadStatus = .success
+                        self.mediaItems[index].uploadProgress = 1.0
+                        print("✅ 第 \(index + 1) 个文件上传成功")
+                        
+                    case .failure(let error):
+                        self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
+                        self.mediaItems[index].uploadProgress = 0
+                        print("❌ 第 \(index + 1) 个文件上传失败: \(error.localizedDescription)")
+                    }
+                    
+                    self.uploadedCount += 1
+                    print("📊 进度: \(self.uploadedCount)/\(self.totalCount)")
+                }
+            }
         }
         
         isUploading = false
-        print("🎉 批量上传完成！")
+        print("🎉 批量上传完成！成功: \(mediaItems.filter { $0.uploadStatus == .success }.count)/\(totalCount)")
         
         // 清理批量上传的临时 Live Photo 视频文件
         cleanupBatchTempFiles()
