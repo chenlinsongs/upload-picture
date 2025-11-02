@@ -142,6 +142,10 @@ struct ContentView: View {
     @State private var uploadedCount: Int = 0
     @State private var totalCount: Int = 0
     
+    // 加载状态
+    @State private var isLoadingMedia: Bool = false
+    @State private var loadingProgress: String = ""
+    
     // 并发控制
     @State private var maxConcurrentUploads: Int = 3  // 最大并发上传数，可调整
     
@@ -232,6 +236,23 @@ struct ContentView: View {
                         selection: $selectedPhotoItem,
                         matching: .any(of: [.images, .livePhotos, .videos]))
                 .padding(.top)
+            
+            // 加载进度提示
+            if isLoadingMedia {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    Text(loadingProgress)
+                        .font(.caption)
+                        .foregroundColor(.blue)
+                }
+                .padding(.top, 8)
+                .padding(.horizontal)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color.blue.opacity(0.1))
+                .cornerRadius(8)
+            }
             
             // 上传按钮区域
             VStack(spacing: 10) {
@@ -364,6 +385,7 @@ struct ContentView: View {
         // 当 selectedPhotoItem 发生变化时，异步加载 Data 和 Image
         .onChange(of: selectedPhotoItem) {
             Task {
+                print("触发selectedPhotoItem")
                 await loadSelectedPhoto()
             }
         }
@@ -392,8 +414,35 @@ struct ContentView: View {
                 }
             }
             
+            // 加载进度提示
+            if isLoadingMedia {
+                VStack(spacing: 8) {
+                    HStack {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("正在加载文件...")
+                            .font(.subheadline)
+                            .foregroundColor(.blue)
+                    }
+                    
+                    if !loadingProgress.isEmpty {
+                        Text(loadingProgress)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    
+                    Text("💡 提示：大视频文件加载较慢，请耐心等待")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                }
+                .padding()
+                .background(Color.blue.opacity(0.1))
+                .cornerRadius(10)
+                .padding(.horizontal)
+            }
+            
             // 选择统计
-            if !selectedPhotoItems.isEmpty {
+            if !selectedPhotoItems.isEmpty && !isLoadingMedia {
                 VStack(spacing: 4) {
                     Text("已选中 \(selectedPhotoItems.count) 个文件")
                         .font(.caption)
@@ -540,9 +589,15 @@ struct ContentView: View {
             return
         }
         
+        // 设置加载状态
+        isLoadingMedia = true
+        loadingProgress = "正在加载文件..."
+        
+        print("进入loadSelectedPhoto方法")
         // 首先尝试加载为视频
         if let movie = try? await selectedPhotoItem.loadTransferable(type: VideoTransferable.self) {
             // 这是一个视频
+            print("开始加载视频")
             self.isVideo = true
             self.isLivePhoto = false
             self.videoURL = movie.url
@@ -579,6 +634,10 @@ struct ContentView: View {
             print("❌ 加载媒体失败")
             resetPhotoStates()
         }
+        
+        // 完成加载，重置加载状态
+        isLoadingMedia = false
+        loadingProgress = ""
     }
     
     // 提取视频信息（时长、缩略图等）
@@ -943,12 +1002,17 @@ struct ContentView: View {
     
     // 批量加载媒体
     private func loadBatchMedia() async {
+        // 设置加载状态
+        isLoadingMedia = true
         mediaItems.removeAll()
         
         print("📦 开始批量加载，共选择 \(selectedPhotoItems.count) 个文件")
         
         for (index, photoItem) in selectedPhotoItems.enumerated() {
-            print("⏳ 正在加载第 \(index + 1)/\(selectedPhotoItems.count) 个文件...")
+            // 更新UI进度
+            let progress = "正在加载 \(index + 1)/\(selectedPhotoItems.count)"
+            loadingProgress = progress
+            print("⏳ \(progress)...")
             // 尝试加载为视频
             if let movie = try? await photoItem.loadTransferable(type: VideoTransferable.self) {
                 let asset = AVURLAsset(url: movie.url)
@@ -1158,6 +1222,9 @@ struct ContentView: View {
             }
         }
         
+        // 完成加载，更新UI状态
+        isLoadingMedia = false
+        loadingProgress = ""
         print("📦 批量加载完成，共 \(mediaItems.count) 个文件")
     }
     
