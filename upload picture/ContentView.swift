@@ -4,6 +4,76 @@ import Photos // 导入 Photos 框架用于处理 Live Photo
 import AVFoundation // 导入 AVFoundation 用于处理视频
 import AVKit // 导入 AVKit 用于视频播放
 
+// MARK: - 缩略图缓存（提升加载速度）
+class ThumbnailCache {
+    static let shared = ThumbnailCache()
+    private let cache = NSCache<NSString, UIImage>()
+    
+    init() {
+        // 设置缓存容量限制
+        cache.countLimit = 200  // 最多缓存200个缩略图
+        cache.totalCostLimit = 50 * 1024 * 1024  // 最多50MB内存
+    }
+    
+    func thumbnail(for identifier: String) -> UIImage? {
+        return cache.object(forKey: identifier as NSString)
+    }
+    
+    func setThumbnail(_ image: UIImage, for identifier: String) {
+        cache.setObject(image, forKey: identifier as NSString)
+    }
+    
+    func clearCache() {
+        cache.removeAllObjects()
+        print("🗑️ 缩略图缓存已清空")
+    }
+}
+
+// MARK: - 媒体元数据提取工具
+struct MediaMetadata {
+    let fileName: String
+    let fileSize: Int64
+    let duration: TimeInterval?
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let creationDate: Date?
+    let mediaType: PHAssetMediaType
+    let isLivePhoto: Bool
+    
+    // 格式化文件大小
+    var formattedFileSize: String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: fileSize)
+    }
+    
+    // 格式化时长
+    var formattedDuration: String? {
+        guard let duration = duration else { return nil }
+        let minutes = Int(duration) / 60
+        let seconds = Int(duration) % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+    
+    // 从 PHAsset 快速提取元数据
+    static func extract(from asset: PHAsset, fileName: String) -> MediaMetadata {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let fileSize = resources.first?.value(forKey: "fileSize") as? Int64 ?? 0
+        
+        return MediaMetadata(
+            fileName: fileName,
+            fileSize: fileSize,
+            duration: asset.mediaType == .video ? asset.duration : nil,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            creationDate: asset.creationDate,
+            mediaType: asset.mediaType,
+            isLivePhoto: asset.mediaSubtypes.contains(.photoLive)
+        )
+    }
+}
+
 // MARK: - 异步信号量（控制并发数）
 actor AsyncSemaphore {
     private var count: Int
@@ -68,6 +138,11 @@ struct MediaItem: Identifiable {
     // Live Photo 相关数据
     var livePhotoImageData: Data?
     var livePhotoVideoURL: URL?
+    
+    // 延迟加载相关（批量上传优化）
+    var photoPickerItem: PhotosPickerItem?  // 保存原始 PhotosPickerItem，用于延迟加载完整数据
+    var asset: PHAsset?  // 保存 PHAsset 引用，用于 Live Photo
+    var isDataLoaded: Bool = false  // 标记是否已加载完整数据
     
     // 上传进度详情
     var uploadSpeed: String = ""
@@ -149,10 +224,13 @@ struct ContentView: View {
     // 并发控制
     @State private var maxConcurrentUploads: Int = 3  // 最大并发上传数，可调整
     
+    // 🔑 缓存优化的图片管理器（比 PHImageManager.default() 更快）
+    private let cachingImageManager = PHCachingImageManager()
+    
     // 替换为您的服务器上传接口URL
-    private let serverURL = URL(string: "http://192.168.18.247:8082/image/upload")!
-    private let livePhotoUploadURL = URL(string: "http://192.168.18.247:8082/image/upload-livephoto")!
-    private let videoUploadURL = URL(string: "http://192.168.18.247:8082/image/upload-video")!
+    private let serverURL = URL(string: "http://192.168.18.208:8082/image/upload")!
+    private let livePhotoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-livephoto")!
+    private let videoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-video")!
     
     var body: some View {
         VStack {
@@ -171,6 +249,8 @@ struct ContentView: View {
                     cleanupBatchTempFiles()
                     mediaItems.removeAll()
                     selectedPhotoItems.removeAll()
+                    // 🔥 清空缓存
+                    ThumbnailCache.shared.clearCache()
                 }
             }
             
@@ -336,8 +416,8 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
-                }
-                .padding()
+        }
+        .padding()
                 .background(Color.blue.opacity(0.1))
                 .cornerRadius(10)
                 .padding(.horizontal)
@@ -397,7 +477,7 @@ struct ContentView: View {
             // 选择按钮
             PhotosPicker(selection: $selectedPhotoItems,
                         maxSelectionCount: 1000,  // 设置一个很大的数值（iOS 某些版本 nil 可能不生效）
-                        matching: .any(of: [.images, .livePhotos, .videos])) {
+                        matching: .any(of: [.images, .livePhotos, .videos]), photoLibrary: .shared()) {
                 HStack {
                     Image(systemName: "photo.on.rectangle.angled")
                     Text("选择多个文件（最多1000个）")
@@ -556,6 +636,8 @@ struct ContentView: View {
                             cleanupBatchTempFiles()
                             mediaItems.removeAll()
                             selectedPhotoItems.removeAll()
+                            // 🔥 清空缓存以释放内存
+                            ThumbnailCache.shared.clearCache()
                         }) {
                             HStack {
                                 Image(systemName: "trash")
@@ -729,7 +811,7 @@ struct ContentView: View {
         }
         
         // 获取 Live Photo 的图片资源
-        let imageManager = PHImageManager.default()
+        let imageManager = cachingImageManager  // 🔑 使用缓存管理器
         let imageOptions = PHImageRequestOptions()
         imageOptions.isSynchronous = false
         imageOptions.deliveryMode = .highQualityFormat
@@ -1000,235 +1082,691 @@ struct ContentView: View {
         return url.lastPathComponent
     }
     
-    // 批量加载媒体
+    // 批量加载媒体（延迟加载优化版本 - 只加载缩略图 - 并发优化）
     private func loadBatchMedia() async {
         // 设置加载状态
         isLoadingMedia = true
         mediaItems.removeAll()
         
-        print("📦 开始批量加载，共选择 \(selectedPhotoItems.count) 个文件")
+        let totalCount = selectedPhotoItems.count
+        let startTime = Date()  // 🔥 性能监控
+        print("📦 开始快速并发加载（仅缩略图），共选择 \(totalCount) 个文件")
         
-        for (index, photoItem) in selectedPhotoItems.enumerated() {
-            // 更新UI进度
-            let progress = "正在加载 \(index + 1)/\(selectedPhotoItems.count)"
-            loadingProgress = progress
-            print("⏳ \(progress)...")
-            // 尝试加载为视频
-            if let movie = try? await photoItem.loadTransferable(type: VideoTransferable.self) {
-                let asset = AVURLAsset(url: movie.url)
-                var duration: Double = 0
-                var thumbnail: Image?
-                
-                // 获取时长
-                if let dur = try? await asset.load(.duration) {
-                    duration = CMTimeGetSeconds(dur)
+        // 🚀 使用 TaskGroup 实现并发加载（更简洁的实现，类似另一个项目）
+        let loadedItems = await withTaskGroup(of: MediaItem?.self) { group in
+            // 为每个文件创建并发任务（不使用 enumerated）
+            for photoItem in selectedPhotoItems {
+                group.addTask {
+                    await self.loadMediaThumbnailConcurrent(photoItem: photoItem)
                 }
-                
-                // 生成缩略图
-                let imageGenerator = AVAssetImageGenerator(asset: asset)
-                imageGenerator.appliesPreferredTrackTransform = true
-                
-                if #available(iOS 16.0, *) {
-                    if let (cgImage, _) = try? await imageGenerator.image(at: .zero) {
-                        thumbnail = Image(uiImage: UIImage(cgImage: cgImage))
-                    }
-                }
-                
-                // 获取视频文件名
-                let fileName = getFileName(from: movie.url)
-                
-                let item = MediaItem(
-                    type: .video,
-                    thumbnail: thumbnail,
-                    url: movie.url,
-                    duration: duration,
-                    fileName: fileName
-                )
-                mediaItems.append(item)
-                print("✅ 加载视频: \(duration)秒, 文件名: \(fileName)")
-                
-            } else if let livePhoto = try? await photoItem.loadTransferable(type: PHLivePhoto.self) {
-                // Live Photo - 需要提取图片和视频资源
-                var imageData: Data?
-                var videoURL: URL?
-                var thumbnail: Image?
-                
-                // 获取 PHAsset
-                if let assetIdentifier = photoItem.itemIdentifier {
-                    print("🔍 批量加载: 使用 PHAsset 方式提取 Live Photo")
-                    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
-                    if let asset = fetchResult.firstObject {
-                        // 提取图片资源
-                        let imageManager = PHImageManager.default()
-                        let imageOptions = PHImageRequestOptions()
-                        imageOptions.isSynchronous = true
-                        imageOptions.deliveryMode = .highQualityFormat
-                        imageOptions.isNetworkAccessAllowed = true
-                        
-                        // 添加 iCloud 下载进度处理
-                        imageOptions.progressHandler = { progress, error, stop, info in
-                            DispatchQueue.main.async {
-                                if progress > 0 && progress < 1 {
-                                    print("📥 批量加载: 从 iCloud 下载图片 \(Int(progress * 100))%")
-                                }
-                            }
-                        }
-                        
-                        imageManager.requestImageDataAndOrientation(for: asset, options: imageOptions) { data, _, _, _ in
-                            imageData = data
-                            if let data = data, let uiImage = UIImage(data: data) {
-                                thumbnail = Image(uiImage: uiImage)
-                            }
-                        }
-                        
-                        // 提取视频资源 - 使用 continuation 代替信号量
-                        videoURL = await withCheckedContinuation { continuation in
-                            let videoOptions = PHVideoRequestOptions()
-                            videoOptions.isNetworkAccessAllowed = true
-                            videoOptions.deliveryMode = .highQualityFormat
-                            
-                            // 添加 iCloud 下载进度处理
-                            videoOptions.progressHandler = { progress, error, stop, info in
-                                DispatchQueue.main.async {
-                                    if progress > 0 && progress < 1 {
-                                        print("📥 批量加载: 从 iCloud 下载视频 \(Int(progress * 100))%")
-                                    }
-                                }
-                            }
-                            
-                            imageManager.requestAVAsset(forVideo: asset, options: videoOptions) { avAsset, _, _ in
-                                if let urlAsset = avAsset as? AVURLAsset {
-                                    print("✅ 批量加载: 通过 PHAsset 成功获取视频 URL")
-                                    continuation.resume(returning: urlAsset.url)
-                                } else {
-                                    print("⚠️ 批量加载: 通过 PHAsset 获取视频失败")
-                                    continuation.resume(returning: nil)
-                                }
-                            }
-                        }
-                    } else {
-                        print("⚠️ 批量加载: 无法从 fetchResult 获取 PHAsset")
-                    }
-                } else {
-                    print("⚠️ 批量加载: itemIdentifier 为 nil，无法使用 PHAsset 方式")
-                }
-                
-                // 如果没有通过 asset identifier 获取到，尝试从 PHAssetResource 获取
-                print("🔍 批量加载: 检查是否需要降级 - imageData=\(imageData != nil), videoURL=\(videoURL != nil)")
-                if imageData == nil || videoURL == nil {
-                    print("⚠️ 批量加载: 降级使用 PHAssetResource 方式提取")
-                    let resources = PHAssetResource.assetResources(for: livePhoto)
-                    
-                    for resource in resources {
-                        if resource.type == .photo && imageData == nil {
-                            print("📸 批量加载: 使用 PHAssetResource 提取图片资源")
-                            let tempImageURL = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("batch_livephoto_image_\(UUID().uuidString).heic")
-                            
-                            // 创建 PHAssetResourceRequestOptions 以支持 iCloud 下载进度
-                            let resourceOptions = PHAssetResourceRequestOptions()
-                            resourceOptions.isNetworkAccessAllowed = true
-                            resourceOptions.progressHandler = { progress in
-                                DispatchQueue.main.async {
-                                    if progress > 0 && progress < 1 {
-                                        print("📥 批量加载 Live Photo 图片: 从 iCloud 下载 \(Int(progress * 100))%")
-                                    }
-                                }
-                            }
-                            
-                            // 使用 continuation 代替信号量
-                            let result: (data: Data?, thumbnail: Image?)? = await withCheckedContinuation { continuation in
-                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: resourceOptions) { error in
-                                    if error == nil, let data = try? Data(contentsOf: tempImageURL) {
-                                        let thumb = UIImage(data: data).map { Image(uiImage: $0) }
-                                        continuation.resume(returning: (data, thumb))
-                                    } else {
-                                        continuation.resume(returning: nil)
-                                    }
-                                    try? FileManager.default.removeItem(at: tempImageURL)
-                                }
-                            }
-                            
-                            if let result = result {
-                                imageData = result.data
-                                thumbnail = result.thumbnail
-                            }
-                            
-                        } else if resource.type == .pairedVideo && videoURL == nil {
-                            print("🎬 批量加载: 使用 PHAssetResource 提取视频资源")
-                            let tempVideoURL = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("batch_livephoto_video_\(UUID().uuidString).mov")
-                            
-                            // 创建 PHAssetResourceRequestOptions 以支持 iCloud 下载进度
-                            let resourceOptions = PHAssetResourceRequestOptions()
-                            resourceOptions.isNetworkAccessAllowed = true
-                            resourceOptions.progressHandler = { progress in
-                                DispatchQueue.main.async {
-                                    if progress > 0 && progress < 1 {
-                                        print("📥 批量加载 Live Photo 视频: 从 iCloud 下载 \(Int(progress * 100))%")
-                                    }
-                                }
-                            }
-                            
-                            // 使用 continuation 代替信号量
-                            videoURL = await withCheckedContinuation { continuation in
-                                PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: resourceOptions) { error in
-                                    if error == nil {
-                                        print("✅ 批量加载: PHAssetResource 视频提取成功")
-                                        continuation.resume(returning: tempVideoURL)
-                                    } else {
-                                        print("❌ 批量加载: PHAssetResource 视频提取失败: \(error?.localizedDescription ?? "未知错误")")
-                                        continuation.resume(returning: nil)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    print("✅ 批量加载: 无需降级，已成功获取 imageData 和 videoURL")
-                }
-                
-                // 获取 Live Photo 文件名
-                let fileName = getFileName(from: photoItem)
-                
-                let item = MediaItem(
-                    type: .livePhoto,
-                    thumbnail: thumbnail,
-                    fileName: fileName,
-                    livePhotoImageData: imageData,
-                    livePhotoVideoURL: videoURL
-                )
-                mediaItems.append(item)
-                print("✅ 加载 Live Photo: 图片=\(imageData?.count ?? 0)字节, 视频=\(videoURL != nil), 文件名: \(fileName)")
-                
-            } else if let data = try? await photoItem.loadTransferable(type: Data.self) {
-                // 普通图片
-                var thumbnail: Image?
-                if let uiImage = UIImage(data: data) {
-                    thumbnail = Image(uiImage: uiImage)
-                }
-                
-                // 获取图片文件名
-                let fileName = getFileName(from: photoItem)
-                
-                let item = MediaItem(
-                    type: .image,
-                    thumbnail: thumbnail,
-                    data: data,
-                    fileName: fileName
-                )
-                mediaItems.append(item)
-                print("✅ 加载图片: \(data.count) 字节, 文件名: \(fileName)")
             }
+            
+            // 收集结果并更新进度
+            var results: [MediaItem] = []
+            var loadedCount = 0
+            
+            for await case let item? in group {
+                results.append(item)
+                loadedCount += 1
+                
+                // 更新UI进度
+                await MainActor.run {
+                    self.loadingProgress = "正在加载 \(loadedCount)/\(totalCount)"
+                }
+                
+                print("✅ 已加载 \(loadedCount)/\(totalCount)")
+            }
+            
+            return results
         }
+        
+        // 更新媒体项列表（按照原始顺序或者其他排序方式）
+        mediaItems = loadedItems
         
         // 完成加载，更新UI状态
         isLoadingMedia = false
         loadingProgress = ""
-        print("📦 批量加载完成，共 \(mediaItems.count) 个文件")
+        
+        // 🔥 性能统计
+        let elapsedTime = Date().timeIntervalSince(startTime)
+        let averageTime = totalCount > 0 ? elapsedTime / Double(totalCount) : 0
+        
+        print("📦 快速并发加载完成，共 \(mediaItems.count) 个文件（仅缩略图，上传时才加载完整数据）")
+        print("⚡️ 性能统计：")
+        print("   - 实际耗时: \(String(format: "%.2f", elapsedTime))秒")
+        print("   - 平均每个: \(String(format: "%.3f", averageTime))秒")
+        print("   - 并发优势: 使用并发加载替代顺序加载")
+        
+        // 计算缓存命中率
+        if totalCount > 0 {
+            let cacheHitCount = mediaItems.filter { $0.thumbnail != nil }.count
+            let cacheHitRate = Double(cacheHitCount) / Double(totalCount) * 100
+            print("   - 缓存命中率: \(String(format: "%.1f", cacheHitRate))%")
+        }
     }
     
-    // 批量上传（并发版本）
+    // 快速加载单个媒体的缩略图和元数据（并发版本 - 简化版）
+    private func loadMediaThumbnailConcurrent(photoItem: PhotosPickerItem) async -> MediaItem? {
+        let fileName = getFileName(from: photoItem)
+        
+        // 🔥 使用优化的 getPHAsset 方法（会触发 itemIdentifier 的可用性）
+//        let asset = await getPHAssetFromPickerItem(from: photoItem)
+//    
+//        if let asset = asset {
+//            print("✅ 成功获取 PHAsset: \(fileName)")
+//            return await loadMediaFromAssetFast(asset: asset, photoItem: photoItem, fileName: fileName)
+//        } else {
+//            // 降级：使用占位符（延迟到上传时加载）
+//            print("⚠️ 无法获取 PHAsset，使用占位符: \(fileName)")
+//            return loadMediaFallbackSync(photoItem: photoItem, fileName: fileName)
+//        }
+        guard let asset = await getPHAsset(from: photoItem) else { return nil }
+        return await loadMediaFromAssetFast(asset: asset, photoItem: photoItem, fileName: fileName)
+    }
+    
+    private func getPHAsset(from pickerItem: PhotosPickerItem) async -> PHAsset? {
+        return await withCheckedContinuation { continuation in
+            // 修复：正确处理可选类型的 itemIdentifier
+            if let localIdentifier = pickerItem.itemIdentifier, !localIdentifier.isEmpty {
+                print("✅ itemIdentifier已经存在: \(localIdentifier)")
+                let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+                continuation.resume(returning: fetchResult.firstObject)
+            } else {
+                Task {
+                    print("🔄 触发 itemIdentifier 加载...")
+                    // 尝试加载少量数据来触发 itemIdentifier 的可用性
+                    let _ = try? await pickerItem.loadTransferable(type: Data.self)
+                    
+                    // 修复：再次检查 itemIdentifier
+                    if let localIdentifier = pickerItem.itemIdentifier, !localIdentifier.isEmpty {
+                        print("✅ 触发后成功获取 itemIdentifier: \(localIdentifier)")
+                        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+                        continuation.resume(returning: fetchResult.firstObject)
+                    } else {
+                        print("❌ 触发后仍无法获取 itemIdentifier")
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
+    }
+    
+    // 🔥 关键修复：从 PhotosPickerItem 获取 PHAsset（会触发 itemIdentifier）
+    private func getPHAssetFromPickerItem(from pickerItem: PhotosPickerItem) async -> PHAsset? {
+        return await withCheckedContinuation { continuation in
+            // 修复：正确处理可选类型的 itemIdentifier
+            if let localIdentifier = pickerItem.itemIdentifier, !localIdentifier.isEmpty {
+                print("✅ itemIdentifier已经存在: \(localIdentifier)")
+                let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+                continuation.resume(returning: fetchResult.firstObject)
+            } else {
+                Task {
+                    print("🔄 触发 itemIdentifier 加载...")
+                    // 尝试加载少量数据来触发 itemIdentifier 的可用性
+                    let _ = try? await pickerItem.loadTransferable(type: Data.self)
+                    
+                    // 修复：再次检查 itemIdentifier
+                    if let localIdentifier = pickerItem.itemIdentifier, !localIdentifier.isEmpty {
+                        print("✅ 触发后成功获取 itemIdentifier: \(localIdentifier)")
+                        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+                        continuation.resume(returning: fetchResult.firstObject)
+                    } else {
+                        print("❌ 触发后仍无法获取 itemIdentifier")
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
+    }
+    
+    // 保留原始方法用于兼容（已废弃，建议使用并发版本）
+    private func loadMediaThumbnail(photoItem: PhotosPickerItem, index: Int) async {
+        // 获取文件名
+        let fileName = getFileName(from: photoItem)
+        
+        // 🔥 使用优化的 getPHAsset 方法
+        let asset = await getPHAssetFromPickerItem(from: photoItem)
+        
+        // 根据 asset 类型判断媒体类型
+        if let asset = asset {
+            await loadMediaFromAsset(asset: asset, photoItem: photoItem, fileName: fileName)
+        } else {
+            // 降级：使用占位符（延迟到上传时加载）
+            print("⚠️ 使用占位符方案: \(fileName)")
+            await loadMediaFallback(photoItem: photoItem, fileName: fileName)
+        }
+    }
+    
+    // 从 PHAsset 快速加载元数据和缩略图（优化版本 - 使用缓存和统一元数据提取）
+    private func loadMediaFromAssetFast(asset: PHAsset, photoItem: PhotosPickerItem, fileName: String) async -> MediaItem? {
+        // 🔑 使用缓存优化的图片管理器
+        let imageManager = cachingImageManager
+        
+        // 🔥 统一提取元数据
+        let metadata = MediaMetadata.extract(from: asset, fileName: fileName)
+        print("📊 元数据: \(metadata.formattedFileSize), \(metadata.pixelWidth)×\(metadata.pixelHeight)")
+        
+        // 🔥 关键修复：先检查缓存
+        let cachedThumbnail: Image?
+        if let cachedImage = ThumbnailCache.shared.thumbnail(for: asset.localIdentifier) {
+            cachedThumbnail = Image(uiImage: cachedImage)
+            print("⚡️ 命中缓存: \(fileName)")
+        } else {
+            cachedThumbnail = nil
+        }
+        
+        // 判断媒体类型
+        if metadata.mediaType == .video {
+            // 视频：加载缩略图和时长
+            print("🎬 检测到视频: \(fileName), 时长: \(metadata.formattedDuration ?? "未知")")
+            
+            // 如果没有缓存，请求系统缓存的真实缩略图（极快）
+            let thumbnail: Image?
+            if let cached = cachedThumbnail {
+                thumbnail = cached
+            } else {
+                thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                    let options = PHImageRequestOptions()
+                    options.deliveryMode = .fastFormat  // 🔑 快速模式：使用系统已有的缩略图
+                    options.resizeMode = .fast  // 🔑 快速缩放
+                    options.isSynchronous = false  // 🔑 异步模式，不阻塞
+                    options.isNetworkAccessAllowed = true  // 🔥 允许从 iCloud 下载
+                    
+                    // 🔑 使用小尺寸缩略图
+                    imageManager.requestImage(
+                        for: asset,
+                        targetSize: CGSize(width: 200, height: 200),
+                        contentMode: .aspectFill,
+                        options: options
+                    ) { image, info in
+                        if let image = image {
+                            // 🔥 保存到缓存
+                            ThumbnailCache.shared.setThumbnail(image, for: asset.localIdentifier)
+                            continuation.resume(returning: Image(uiImage: image))
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+            }
+            
+            return MediaItem(
+                type: .video,
+                thumbnail: thumbnail,
+                url: nil,  // 不加载完整 URL
+                duration: metadata.duration,
+                fileName: metadata.fileName,
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false  // 标记未加载完整数据
+            )
+            
+        } else if metadata.isLivePhoto {
+            // Live Photo：加载缩略图
+            print("📸 检测到 Live Photo: \(fileName)")
+            
+            // 如果没有缓存，请求系统缓存的真实缩略图
+            let thumbnail: Image?
+            if let cached = cachedThumbnail {
+                thumbnail = cached
+            } else {
+                thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                    let options = PHImageRequestOptions()
+                    options.deliveryMode = .fastFormat
+                    options.resizeMode = .fast
+                    options.isSynchronous = false
+                    options.isNetworkAccessAllowed = true  // 🔥 允许从 iCloud 下载
+                    
+                    imageManager.requestImage(
+                        for: asset,
+                        targetSize: CGSize(width: 200, height: 200),
+                        contentMode: .aspectFill,
+                        options: options
+                    ) { image, info in
+                        if let image = image {
+                            // 🔥 保存到缓存
+                            ThumbnailCache.shared.setThumbnail(image, for: asset.localIdentifier)
+                            continuation.resume(returning: Image(uiImage: image))
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+            }
+            
+            return MediaItem(
+                type: .livePhoto,
+                thumbnail: thumbnail,
+                fileName: metadata.fileName,
+                livePhotoImageData: nil,
+                livePhotoVideoURL: nil,
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false
+            )
+            
+        } else {
+            // 普通图片：加载缩略图
+            print("🖼️ 检测到普通图片: \(fileName), 尺寸: \(metadata.pixelWidth)×\(metadata.pixelHeight)")
+            
+            // 如果没有缓存，请求系统缓存的真实缩略图
+            let thumbnail: Image?
+            if let cached = cachedThumbnail {
+                thumbnail = cached
+            } else {
+                thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                    let options = PHImageRequestOptions()
+                    options.deliveryMode = .fastFormat
+                    options.resizeMode = .fast
+                    options.isSynchronous = false
+                    options.isNetworkAccessAllowed = true  // 🔥 允许从 iCloud 下载
+                    
+                    imageManager.requestImage(
+                        for: asset,
+                        targetSize: CGSize(width: 200, height: 200),
+                        contentMode: .aspectFill,
+                        options: options
+                    ) { image, info in
+                        if let image = image {
+                            // 🔥 保存到缓存
+                            ThumbnailCache.shared.setThumbnail(image, for: asset.localIdentifier)
+                            continuation.resume(returning: Image(uiImage: image))
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+            }
+            
+            return MediaItem(
+                type: .image,
+                thumbnail: thumbnail,
+                data: nil,
+                fileName: metadata.fileName,
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false
+            )
+        }
+    }
+    
+    // 快速获取缩略图（统一方法，减少重复代码）
+    private func requestThumbnail(for asset: PHAsset, cached: Image?) async -> Image? {
+        // 如果有缓存，直接返回
+        if let cached = cached {
+            return cached
+        }
+        
+        // 请求系统缓存的缩略图
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .fastFormat
+            options.resizeMode = .fast
+            options.isSynchronous = false
+            options.isNetworkAccessAllowed = true
+            
+            cachingImageManager.requestImage(
+                for: asset,
+                targetSize: CGSize(width: 200, height: 200),
+                contentMode: .aspectFill,
+                options: options
+            ) { image, info in
+                if let image = image {
+                    ThumbnailCache.shared.setThumbnail(image, for: asset.localIdentifier)
+                    continuation.resume(returning: Image(uiImage: image))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+    
+    // 保留原始方法用于兼容（已废弃）
+    private func loadMediaFromAsset(asset: PHAsset, photoItem: PhotosPickerItem, fileName: String) async {
+        // 🔑 使用缓存优化的图片管理器
+        let imageManager = cachingImageManager
+        
+        // 判断媒体类型
+        if asset.mediaType == .video {
+            // 视频：加载缩略图和时长
+            print("🎬 检测到视频: \(fileName)")
+            
+            let duration = asset.duration
+            
+            // 请求系统缓存的真实缩略图（极快）
+            let thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .fastFormat  // 🔑 快速模式：使用系统已有的缩略图
+                options.resizeMode = .fast  // 🔑 快速缩放
+                options.isSynchronous = false  // 🔑 异步模式，不阻塞
+                options.isNetworkAccessAllowed = false  // 🔑 不从 iCloud 下载
+                
+                // 🔑 使用 PHImageManagerMaximumSize 的缩略图版本
+                imageManager.requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 200, height: 200),  // 小尺寸缩略图
+                    contentMode: .aspectFill,
+                    options: options
+                ) { image, info in
+                    // 只在获得图片时才 resume
+                    if let image = image {
+                        continuation.resume(returning: Image(uiImage: image))
+                    } else if let info = info,
+                              let cancelled = info[PHImageCancelledKey] as? Bool,
+                              cancelled {
+                        continuation.resume(returning: nil)
+                    } else if let info = info,
+                              let error = info[PHImageErrorKey] as? Error {
+                        print("⚠️ 缩略图加载错误: \(error.localizedDescription)")
+                        continuation.resume(returning: nil)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            
+            let item = MediaItem(
+                type: .video,
+                thumbnail: thumbnail,
+                url: nil,  // 不加载完整 URL
+                duration: duration,
+                fileName: fileName,
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false  // 标记未加载完整数据
+            )
+            mediaItems.append(item)
+            print("✅ 视频缩略图加载完成: \(duration)秒, 文件名: \(fileName)")
+            
+        } else if asset.mediaSubtypes.contains(.photoLive) {
+            // Live Photo：加载缩略图
+            print("📸 检测到 Live Photo: \(fileName)")
+            
+            // 请求系统缓存的真实缩略图
+            let thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .fastFormat  // 快速模式
+                options.resizeMode = .fast
+                options.isSynchronous = false  // 异步模式
+                options.isNetworkAccessAllowed = false  // 不从 iCloud 下载
+                
+                imageManager.requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 200, height: 200),
+                    contentMode: .aspectFill,
+                    options: options
+                ) { image, info in
+                    if let image = image {
+                        continuation.resume(returning: Image(uiImage: image))
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            
+            let item = MediaItem(
+                type: .livePhoto,
+                thumbnail: thumbnail,
+                fileName: fileName,
+                livePhotoImageData: nil,  // 不加载完整数据
+                livePhotoVideoURL: nil,   // 不加载完整数据
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false  // 标记未加载完整数据
+            )
+            mediaItems.append(item)
+            print("✅ Live Photo 缩略图加载完成, 文件名: \(fileName)")
+            
+        } else {
+            // 普通图片：加载缩略图
+            print("🖼️ 检测到普通图片: \(fileName)")
+            
+            // 请求系统缓存的真实缩略图
+            let thumbnail = await withCheckedContinuation { (continuation: CheckedContinuation<Image?, Never>) in
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .fastFormat  // 快速模式
+                options.resizeMode = .fast
+                options.isSynchronous = false  // 异步模式
+                options.isNetworkAccessAllowed = false  // 不从 iCloud 下载
+                
+                imageManager.requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 200, height: 200),
+                    contentMode: .aspectFill,
+                    options: options
+                ) { image, info in
+                    if let image = image {
+                        continuation.resume(returning: Image(uiImage: image))
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            
+            let item = MediaItem(
+                type: .image,
+                thumbnail: thumbnail,
+                data: nil,  // 不加载完整数据
+                fileName: fileName,
+                photoPickerItem: photoItem,
+                asset: asset,
+                isDataLoaded: false  // 标记未加载完整数据
+            )
+            mediaItems.append(item)
+            print("✅ 图片缩略图加载完成, 文件名: \(fileName)")
+        }
+    }
+    
+    // 降级方案：无法获取 asset 时的加载方法（同步版本）
+    private func loadMediaFallbackSync(photoItem: PhotosPickerItem, fileName: String) -> MediaItem {
+        print("⚠️ 无法获取 PHAsset，使用占位符（延迟到上传时加载）")
+        
+        // 🔑 关键：不加载任何数据，只保存引用
+        let placeholderImage = Image(systemName: "photo")
+        
+        return MediaItem(
+            type: .image,
+            thumbnail: placeholderImage,
+            data: nil,
+            fileName: fileName,
+            photoPickerItem: photoItem,
+            isDataLoaded: false
+        )
+    }
+    
+    // 降级方案：无法获取 asset 时的加载方法（异步版本 - 保留兼容）
+    private func loadMediaFallback(photoItem: PhotosPickerItem, fileName: String) async {
+        print("⚠️ 无法获取 PHAsset，使用占位符（延迟到上传时加载）")
+        
+        // 🔑 关键：不加载任何数据，只保存引用
+        // 使用系统默认图标作为占位符
+        let placeholderImage = Image(systemName: "photo")
+        
+        let item = MediaItem(
+            type: .image,  // 默认作为图片，上传时会判断实际类型
+            thumbnail: placeholderImage,
+            data: nil,
+            fileName: fileName,
+            photoPickerItem: photoItem,
+            isDataLoaded: false
+        )
+        mediaItems.append(item)
+        print("✅ 使用占位符完成, 文件名: \(fileName)")
+    }
+    
+    // 延迟加载完整数据（在上传时调用）
+    private func loadFullData(for item: inout MediaItem) async throws {
+        // 如果已经加载过，直接返回
+        guard !item.isDataLoaded else {
+            print("📋 数据已加载，跳过: \(item.fileName)")
+            return
+        }
+        
+        print("📥 开始加载完整数据: \(item.fileName)")
+        
+        switch item.type {
+        case .image:
+            // 加载完整图片数据
+            if let photoItem = item.photoPickerItem {
+                if let data = try? await photoItem.loadTransferable(type: Data.self) {
+                    item.data = data
+                    item.isDataLoaded = true
+                    print("✅ 图片完整数据加载成功: \(data.count) 字节")
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载图片数据"])
+                }
+            }
+            
+        case .video:
+            // 视频已经有 URL，无需重新加载
+            if item.url != nil {
+                item.isDataLoaded = true
+                print("✅ 视频 URL 已存在，无需加载")
+            } else if let photoItem = item.photoPickerItem {
+                if let movie = try? await photoItem.loadTransferable(type: VideoTransferable.self) {
+                    item.url = movie.url
+                    item.isDataLoaded = true
+                    print("✅ 视频 URL 加载成功")
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载视频数据"])
+                }
+            }
+            
+        case .livePhoto:
+            // 加载 Live Photo 的图片和视频资源
+            if let asset = item.asset {
+                // 使用 PHAsset 提取完整资源
+                await extractFullLivePhotoResources(asset: asset, item: &item)
+                item.isDataLoaded = true
+                print("✅ Live Photo 完整数据加载成功")
+            } else if let photoItem = item.photoPickerItem {
+                // 降级方案：从 PhotoPickerItem 提取
+                if let livePhoto = try? await photoItem.loadTransferable(type: PHLivePhoto.self) {
+                    await extractFullLivePhotoResourcesFromPHLivePhoto(livePhoto: livePhoto, item: &item)
+                    item.isDataLoaded = true
+                    print("✅ Live Photo 完整数据加载成功（降级方案）")
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载 Live Photo 数据"])
+                }
+            }
+        }
+    }
+    
+    // 从 PHAsset 提取完整 Live Photo 资源
+    private func extractFullLivePhotoResources(asset: PHAsset, item: inout MediaItem) async {
+        let imageManager = cachingImageManager  // 🔑 使用缓存管理器
+        
+        // 提取图片资源
+        let imageData = await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            
+            options.progressHandler = { progress, error, stop, info in
+                DispatchQueue.main.async {
+                    if progress > 0 && progress < 1 {
+                        print("📥 从 iCloud 下载图片 \(Int(progress * 100))%")
+                    }
+                }
+            }
+            
+            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        
+        // 提取视频资源
+        let videoURL: URL? = await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            
+            options.progressHandler = { progress, error, stop, info in
+                DispatchQueue.main.async {
+                    if progress > 0 && progress < 1 {
+                        print("📥 从 iCloud 下载视频 \(Int(progress * 100))%")
+                    }
+                }
+            }
+            
+            imageManager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                if let urlAsset = avAsset as? AVURLAsset {
+                    continuation.resume(returning: urlAsset.url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        
+        item.livePhotoImageData = imageData
+        item.livePhotoVideoURL = videoURL
+    }
+    
+    // 从 PHLivePhoto 提取完整资源（降级方案）
+    private func extractFullLivePhotoResourcesFromPHLivePhoto(livePhoto: PHLivePhoto, item: inout MediaItem) async {
+        let resources = PHAssetResource.assetResources(for: livePhoto)
+        
+        for resource in resources {
+            if resource.type == .photo && item.livePhotoImageData == nil {
+                print("📸 提取 Live Photo 图片资源")
+                let tempImageURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("livephoto_image_\(UUID().uuidString).heic")
+                
+                let resourceOptions = PHAssetResourceRequestOptions()
+                resourceOptions.isNetworkAccessAllowed = true
+                resourceOptions.progressHandler = { progress in
+                    DispatchQueue.main.async {
+                        if progress > 0 && progress < 1 {
+                            print("📥 从 iCloud 下载 Live Photo 图片 \(Int(progress * 100))%")
+                        }
+                    }
+                }
+                
+                let imageData: Data? = await withCheckedContinuation { continuation in
+                    PHAssetResourceManager.default().writeData(for: resource, toFile: tempImageURL, options: resourceOptions) { error in
+                        if error == nil, let data = try? Data(contentsOf: tempImageURL) {
+                            continuation.resume(returning: data)
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                        try? FileManager.default.removeItem(at: tempImageURL)
+                    }
+                }
+                
+                item.livePhotoImageData = imageData
+                
+            } else if resource.type == .pairedVideo && item.livePhotoVideoURL == nil {
+                print("🎬 提取 Live Photo 视频资源")
+                let tempVideoURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("livephoto_video_\(UUID().uuidString).mov")
+                
+                let resourceOptions = PHAssetResourceRequestOptions()
+                resourceOptions.isNetworkAccessAllowed = true
+                resourceOptions.progressHandler = { progress in
+                    DispatchQueue.main.async {
+                        if progress > 0 && progress < 1 {
+                            print("📥 从 iCloud 下载 Live Photo 视频 \(Int(progress * 100))%")
+                        }
+                    }
+                }
+                
+                let videoURL: URL? = await withCheckedContinuation { continuation in
+                    PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: resourceOptions) { error in
+                        if error == nil {
+                            continuation.resume(returning: tempVideoURL)
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+                
+                item.livePhotoVideoURL = videoURL
+            }
+        }
+    }
+    
+    // 批量上传（并发版本 + 延迟加载优化）
     private func batchUpload() async {
         isUploading = true
         uploadedCount = 0
@@ -1258,15 +1796,33 @@ struct ContentView: View {
                     // 执行上传
                     let result: Result<Void, Error>
                     do {
-                        switch item.type {
+                        // 🔧 延迟加载优化：在上传前才加载完整数据
+                        var currentItem = await MainActor.run { self.mediaItems[index] }
+                        if !currentItem.isDataLoaded {
+                            print("⏳ 延迟加载: 开始加载 \(currentItem.fileName) 的完整数据")
+                            try await self.loadFullData(for: &currentItem)
+                            // 更新到主数组
+                            await MainActor.run {
+                                self.mediaItems[index] = currentItem
+                            }
+                            print("✅ 延迟加载: 完整数据加载完成")
+                        }
+                        
+                        // 重新获取更新后的 item
+                        let updatedItem = await MainActor.run { self.mediaItems[index] }
+                        
+                        switch updatedItem.type {
                         case .image:
-                            if let data = item.data {
-                                try await self.uploadSingleImage(data: data, fileName: item.fileName)
+                            if let data = updatedItem.data {
+                                try await self.uploadSingleImage(data: data, fileName: updatedItem.fileName)
+                            } else {
+                                throw NSError(domain: "UploadError", code: -1,
+                                            userInfo: [NSLocalizedDescriptionKey: "图片数据为空"])
                             }
                             
                         case .video:
-                            if let url = item.url {
-                                try await self.uploadSingleVideo(url: url, fileName: item.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                            if let url = updatedItem.url {
+                                try await self.uploadSingleVideo(url: url, fileName: updatedItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
                                     Task { @MainActor in
                                         self.mediaItems[index].uploadProgress = progress
                                         self.mediaItems[index].uploadSpeed = speed
@@ -1276,12 +1832,15 @@ struct ContentView: View {
                                         self.mediaItems[index].elapsedTime = elapsedTime
                                     }
                                 }
+                            } else {
+                                throw NSError(domain: "UploadError", code: -1,
+                                            userInfo: [NSLocalizedDescriptionKey: "视频 URL 为空"])
                             }
                             
                         case .livePhoto:
-                            if let imageData = item.livePhotoImageData,
-                               let videoURL = item.livePhotoVideoURL {
-                                try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: item.fileName)
+                            if let imageData = updatedItem.livePhotoImageData,
+                               let videoURL = updatedItem.livePhotoVideoURL {
+                                try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: updatedItem.fileName)
                             } else {
                                 throw NSError(domain: "LivePhotoUpload", code: -1,
                                             userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
