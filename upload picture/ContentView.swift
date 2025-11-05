@@ -151,6 +151,9 @@ struct MediaItem: Identifiable {
     var estimatedTimeRemaining: String = ""
     var elapsedTime: String = ""
     
+    // 成功状态消息（用于区分"上传成功"和"文件已存在"）
+    var successMessage: String = "上传成功"
+    
     enum MediaType {
         case image
         case livePhoto
@@ -228,9 +231,10 @@ struct ContentView: View {
     private let cachingImageManager = PHCachingImageManager()
     
     // 替换为您的服务器上传接口URL
-    private let serverURL = URL(string: "http://192.168.18.208:8082/image/upload")!
-    private let livePhotoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-livephoto")!
-    private let videoUploadURL = URL(string: "http://192.168.18.208:8082/image/upload-video")!
+    private let serverURL = URL(string: "http://192.168.18.147:8082/image/upload")!
+    private let livePhotoUploadURL = URL(string: "http://192.168.18.147:8082/image/upload-livephoto")!
+    private let videoUploadURL = URL(string: "http://192.168.18.147:8082/image/upload-video")!
+    private let checkFileExistsURL = URL(string: "http://192.168.18.147:8082/image/check-exists")!
     
     var body: some View {
         VStack {
@@ -1676,31 +1680,56 @@ struct ContentView: View {
             }
         }
         
-        // 提取视频资源
-        let videoURL: URL? = await withCheckedContinuation { continuation in
-            let options = PHVideoRequestOptions()
-            options.isNetworkAccessAllowed = true
-            options.deliveryMode = .highQualityFormat
-            
-            options.progressHandler = { progress, error, stop, info in
-                DispatchQueue.main.async {
-                    if progress > 0 && progress < 1 {
-                        print("📥 从 iCloud 下载视频 \(Int(progress * 100))%")
+        // 🔧 修复：使用 PHAssetResource 提取 Live Photo 的配对视频
+        let resources = PHAssetResource.assetResources(for: asset)
+        var videoURL: URL? = nil
+        
+        // 查找配对视频资源
+        for resource in resources {
+            if resource.type == .pairedVideo {
+                print("🎬 找到 Live Photo 配对视频资源")
+                let tempVideoURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("livephoto_video_\(UUID().uuidString).mov")
+                
+                let resourceOptions = PHAssetResourceRequestOptions()
+                resourceOptions.isNetworkAccessAllowed = true
+                resourceOptions.progressHandler = { progress in
+                    DispatchQueue.main.async {
+                        if progress > 0 && progress < 1 {
+                            print("📥 从 iCloud 下载视频 \(Int(progress * 100))%")
+                        }
                     }
                 }
-            }
-            
-            imageManager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
-                if let urlAsset = avAsset as? AVURLAsset {
-                    continuation.resume(returning: urlAsset.url)
-                } else {
-                    continuation.resume(returning: nil)
+                
+                videoURL = await withCheckedContinuation { continuation in
+                    PHAssetResourceManager.default().writeData(for: resource, toFile: tempVideoURL, options: resourceOptions) { error in
+                        if let error = error {
+                            print("❌ 写入视频文件失败: \(error.localizedDescription)")
+                            continuation.resume(returning: nil)
+                        } else {
+                            print("✅ 视频文件写入成功: \(tempVideoURL.path)")
+                            continuation.resume(returning: tempVideoURL)
+                        }
+                    }
                 }
+                break
             }
         }
         
         item.livePhotoImageData = imageData
         item.livePhotoVideoURL = videoURL
+        
+        if imageData != nil {
+            print("✅ Live Photo 图片提取成功")
+        } else {
+            print("⚠️ Live Photo 图片提取失败")
+        }
+        
+        if videoURL != nil {
+            print("✅ Live Photo 视频提取成功")
+        } else {
+            print("⚠️ Live Photo 视频提取失败")
+        }
     }
     
     // 从 PHLivePhoto 提取完整资源（降级方案）
@@ -1778,7 +1807,7 @@ struct ContentView: View {
         let semaphore = AsyncSemaphore(value: maxConcurrentUploads)
         
         // 使用 TaskGroup 进行并发上传
-        await withTaskGroup(of: (Int, Result<Void, Error>).self) { group in
+        await withTaskGroup(of: (Int, Result<(uploaded: Bool, message: String), Error>).self) { group in
             // 为每个文件添加上传任务
             for index in mediaItems.indices {
                 let item = mediaItems[index]
@@ -1794,59 +1823,83 @@ struct ContentView: View {
                     }
                     
                     // 执行上传
-                    let result: Result<Void, Error>
+                    let result: Result<(uploaded: Bool, message: String), Error>
                     do {
-                        // 🔧 延迟加载优化：在上传前才加载完整数据
-                        var currentItem = await MainActor.run { self.mediaItems[index] }
-                        if !currentItem.isDataLoaded {
-                            print("⏳ 延迟加载: 开始加载 \(currentItem.fileName) 的完整数据")
-                            try await self.loadFullData(for: &currentItem)
-                            // 更新到主数组
-                            await MainActor.run {
-                                self.mediaItems[index] = currentItem
-                            }
-                            print("✅ 延迟加载: 完整数据加载完成")
-                        }
+                        // 获取当前 item 的基本信息（文件名和类型）
+                        let currentItem = await MainActor.run { self.mediaItems[index] }
                         
-                        // 重新获取更新后的 item
-                        let updatedItem = await MainActor.run { self.mediaItems[index] }
-                        
-                        switch updatedItem.type {
+                        // 🔍 第一步：先检查文件是否已存在于服务器（无需加载完整数据）
+                        let fileType: String
+                        switch currentItem.type {
                         case .image:
-                            if let data = updatedItem.data {
-                                try await self.uploadSingleImage(data: data, fileName: updatedItem.fileName)
-                            } else {
-                                throw NSError(domain: "UploadError", code: -1,
-                                            userInfo: [NSLocalizedDescriptionKey: "图片数据为空"])
-                            }
-                            
+                            fileType = "image"
                         case .video:
-                            if let url = updatedItem.url {
-                                try await self.uploadSingleVideo(url: url, fileName: updatedItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
-                                    Task { @MainActor in
-                                        self.mediaItems[index].uploadProgress = progress
-                                        self.mediaItems[index].uploadSpeed = speed
-                                        self.mediaItems[index].uploadedSize = uploadedSize
-                                        self.mediaItems[index].totalSize = totalSize
-                                        self.mediaItems[index].estimatedTimeRemaining = estimatedTime
-                                        self.mediaItems[index].elapsedTime = elapsedTime
-                                    }
+                            fileType = "video"
+                        case .livePhoto:
+                            fileType = "livephoto"
+                        }
+                        
+                        let fileExists = try await self.checkFileExists(fileName: currentItem.fileName, fileType: fileType)
+                        
+                        if fileExists {
+                            // 文件已存在，跳过上传（无需加载完整数据，节省时间和内存）
+                            print("✅ 文件已存在，跳过上传和数据加载: \(currentItem.fileName)")
+                            result = .success((uploaded: false, message: "文件已存在"))
+                        } else {
+                            // 🔧 第二步：文件不存在，才进行延迟加载完整数据
+                            var updatableItem = currentItem
+                            if !updatableItem.isDataLoaded {
+                                print("⏳ 延迟加载: 文件未上传，开始加载 \(updatableItem.fileName) 的完整数据")
+                                try await self.loadFullData(for: &updatableItem)
+                                // 更新到主数组 - Swift 6 并发安全修复
+                                let loadedItem = updatableItem  // 创建常量避免捕获可变变量
+                                await MainActor.run {
+                                    self.mediaItems[index] = loadedItem
                                 }
-                            } else {
-                                throw NSError(domain: "UploadError", code: -1,
-                                            userInfo: [NSLocalizedDescriptionKey: "视频 URL 为空"])
+                                print("✅ 延迟加载: 完整数据加载完成")
                             }
                             
-                        case .livePhoto:
-                            if let imageData = updatedItem.livePhotoImageData,
-                               let videoURL = updatedItem.livePhotoVideoURL {
-                                try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: updatedItem.fileName)
-                            } else {
-                                throw NSError(domain: "LivePhotoUpload", code: -1,
-                                            userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
+                            // 重新获取更新后的 item
+                            let uploadItem = await MainActor.run { self.mediaItems[index] }
+                            
+                            // 第三步：执行上传
+                            switch uploadItem.type {
+                            case .image:
+                                if let data = uploadItem.data {
+                                    try await self.uploadSingleImage(data: data, fileName: uploadItem.fileName)
+                                } else {
+                                    throw NSError(domain: "UploadError", code: -1,
+                                                userInfo: [NSLocalizedDescriptionKey: "图片数据为空"])
+                                }
+                                
+                            case .video:
+                                if let url = uploadItem.url {
+                                    try await self.uploadSingleVideo(url: url, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                        Task { @MainActor in
+                                            self.mediaItems[index].uploadProgress = progress
+                                            self.mediaItems[index].uploadSpeed = speed
+                                            self.mediaItems[index].uploadedSize = uploadedSize
+                                            self.mediaItems[index].totalSize = totalSize
+                                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                                            self.mediaItems[index].elapsedTime = elapsedTime
+                                        }
+                                    }
+                                } else {
+                                    throw NSError(domain: "UploadError", code: -1,
+                                                userInfo: [NSLocalizedDescriptionKey: "视频 URL 为空"])
+                                }
+                                
+                            case .livePhoto:
+                                if let imageData = uploadItem.livePhotoImageData,
+                                   let videoURL = uploadItem.livePhotoVideoURL {
+                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName)
+                                } else {
+                                    throw NSError(domain: "LivePhotoUpload", code: -1,
+                                                userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
+                                }
                             }
+                            result = .success((uploaded: true, message: "上传成功"))
                         }
-                        result = .success(())
                     } catch {
                         result = .failure(error)
                     }
@@ -1862,10 +1915,18 @@ struct ContentView: View {
             for await (index, result) in group {
                 await MainActor.run {
                     switch result {
-                    case .success:
+                    case .success(let info):
                         self.mediaItems[index].uploadStatus = .success
                         self.mediaItems[index].uploadProgress = 1.0
-                        print("✅ 第 \(index + 1) 个文件上传成功")
+                        
+                        // 设置不同的成功消息
+                        if info.uploaded {
+                            self.mediaItems[index].successMessage = "上传成功"
+                            print("✅ 第 \(index + 1) 个文件上传成功")
+                        } else {
+                            self.mediaItems[index].successMessage = "文件已存在"
+                            print("⏭️ 第 \(index + 1) 个文件已存在，已跳过")
+                        }
                         
                     case .failure(let error):
                         self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
@@ -1896,6 +1957,51 @@ struct ContentView: View {
             }
         }
     }
+    
+    // MARK: - 文件存在性检查
+    
+    // 检查文件是否已存在于服务器
+    private func checkFileExists(fileName: String, fileType: String) async throws -> Bool {
+        print("🔍 检查文件是否已存在: \(fileName), 类型: \(fileType)")
+        
+        var request = URLRequest(url: checkFileExistsURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        
+        // 构建请求体
+        let requestBody: [String: String] = [
+            "fileName": fileName,
+            "fileType": fileType
+        ]
+        
+        request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
+        
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NSError(domain: "CheckError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的响应"])
+        }
+        
+        print("   响应状态码: \(httpResponse.statusCode)")
+        
+        guard httpResponse.statusCode == 200 else {
+            let errorMsg = String(data: data, encoding: .utf8) ?? "未知错误"
+            print("   ❌ 检查失败: \(errorMsg)")
+            throw NSError(domain: "CheckError", code: httpResponse.statusCode, 
+                        userInfo: [NSLocalizedDescriptionKey: "检查失败: \(errorMsg)"])
+        }
+        
+        // 解析响应
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let exists = json["exists"] as? Bool {
+            print("   ✅ 检查结果: 文件\(exists ? "已存在" : "不存在")")
+            return exists
+        }
+        
+        throw NSError(domain: "CheckError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法解析响应"])
+    }
+    
+    // MARK: - 上传相关方法
     
     // 上传单个图片（返回结果）
     private func uploadSingleImage(data: Data, fileName: String = "image.jpg") async throws {
@@ -2647,9 +2753,9 @@ struct MediaItemRow: View {
             }
             
         case .success:
-            Label("上传成功", systemImage: "checkmark.circle.fill")
+            Label(item.successMessage, systemImage: item.successMessage == "文件已存在" ? "checkmark.circle" : "checkmark.circle.fill")
                 .font(.caption)
-                .foregroundColor(.green)
+                .foregroundColor(item.successMessage == "文件已存在" ? .blue : .green)
             
         case .failed(let error):
             VStack(alignment: .leading, spacing: 2) {
