@@ -225,7 +225,7 @@ struct ContentView: View {
     @State private var loadingProgress: String = ""
     
     // 并发控制
-    @State private var maxConcurrentUploads: Int = 3  // 最大并发上传数，可调整
+    @State private var maxConcurrentUploads: Int = 10  // 最大并发上传数，可调整
     
     // 🔑 缓存优化的图片管理器（比 PHImageManager.default() 更快）
     private let cachingImageManager = PHCachingImageManager()
