@@ -217,8 +217,12 @@ struct ContentView: View {
     @State private var mediaItems: [MediaItem] = []
     @State private var isBatchMode: Bool = false
     @State private var isUploading: Bool = false
+    @State private var showCustomPicker: Bool = false
     @State private var uploadedCount: Int = 0
     @State private var totalCount: Int = 0
+    @State private var successCount: Int = 0
+    @State private var existingCount: Int = 0
+    @State private var failedCount: Int = 0
     
     // 加载状态
     @State private var isLoadingMedia: Bool = false
@@ -479,22 +483,45 @@ struct ContentView: View {
     var batchUploadView: some View {
         VStack {
             // 选择按钮
-            PhotosPicker(selection: $selectedPhotoItems,
-                        maxSelectionCount: 1000,  // 设置一个很大的数值（iOS 某些版本 nil 可能不生效）
-                        matching: .any(of: [.images, .livePhotos, .videos]), photoLibrary: .shared()) {
-                HStack {
-                    Image(systemName: "photo.on.rectangle.angled")
-                    Text("选择多个文件（最多1000个）")
+            HStack(spacing: 12) {
+                PhotosPicker(selection: $selectedPhotoItems,
+                            maxSelectionCount: 1000,  // 设置一个很大的数值（iOS 某些版本 nil 可能不生效）
+                            matching: .any(of: [.images, .livePhotos, .videos]), photoLibrary: .shared()) {
+                    HStack {
+                        Image(systemName: "photo.on.rectangle.angled")
+                        Text("选择文件")
+                    }
+                    .font(.headline)
+                    .foregroundColor(.blue)
+                    .padding()
+                    .background(Color.blue.opacity(0.1))
+                    .cornerRadius(10)
                 }
-                .font(.headline)
-                .foregroundColor(.blue)
-                .padding()
-                .background(Color.blue.opacity(0.1))
-                .cornerRadius(10)
+                .onChange(of: selectedPhotoItems) {
+                    Task {
+                        await loadBatchMedia()
+                    }
+                }
+                
+                Button(action: {
+                    showCustomPicker = true
+                }) {
+                    HStack {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text("自定义选择")
+                    }
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .padding()
+                    .background(Color.green)
+                    .cornerRadius(10)
+                }
             }
-            .onChange(of: selectedPhotoItems) {
-                Task {
-                    await loadBatchMedia()
+            .sheet(isPresented: $showCustomPicker) {
+                CustomMediaPicker { selectedAssets in
+                    Task {
+                        await loadAssetsDirectly(selectedAssets)
+                    }
                 }
             }
             
@@ -604,20 +631,167 @@ struct ContentView: View {
                 // 批量上传按钮
                 VStack(spacing: 10) {
                     if isUploading {
-                        VStack {
+                        VStack(spacing: 8) {
                             ProgressView(value: Double(uploadedCount), total: Double(totalCount))
                                 .progressViewStyle(.linear)
                             
-                            Text("\(uploadedCount) / \(totalCount) 已上传")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            Text("\(uploadedCount) / \(totalCount) 已处理")
+                                .font(.headline)
+                                .foregroundColor(.primary)
+                            
+                            HStack(spacing: 16) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.green)
+                                            .font(.caption)
+                                        Text("新上传: \(successCount)")
+                                            .font(.caption)
+                                            .foregroundColor(.green)
+                                    }
+                                    
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "checkmark.circle")
+                                            .foregroundColor(.blue)
+                                            .font(.caption)
+                                        Text("已存在: \(existingCount)")
+                                            .font(.caption)
+                                            .foregroundColor(.blue)
+                                    }
+                                }
+                                
+                                Spacer()
+                                
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Text("总成功: \(successCount + existingCount)")
+                                            .font(.caption)
+                                            .foregroundColor(.green)
+                                            .fontWeight(.semibold)
+                                        Image(systemName: "arrow.up.circle.fill")
+                                            .foregroundColor(.green)
+                                            .font(.caption)
+                                    }
+                                    
+                                    if failedCount > 0 {
+                                        HStack(spacing: 4) {
+                                            Text("失败: \(failedCount)")
+                                                .font(.caption)
+                                                .foregroundColor(.red)
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundColor(.red)
+                                                .font(.caption)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 8)
                             
                             Text("并发数: \(maxConcurrentUploads)")
                                 .font(.caption2)
-                                .foregroundColor(.blue)
+                                .foregroundColor(.secondary)
                         }
                         .padding()
+                        .background(Color.blue.opacity(0.05))
+                        .cornerRadius(12)
                     } else {
+                        // 上传完成后显示总结
+                        if uploadedCount > 0 && uploadedCount == totalCount {
+                            VStack(spacing: 12) {
+                                HStack {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.title)
+                                        .foregroundColor(.green)
+                                    Text("上传完成")
+                                        .font(.title3)
+                                        .fontWeight(.bold)
+                                        .foregroundColor(.primary)
+                                }
+                                
+                                VStack(spacing: 8) {
+                                    HStack {
+                                        Text("总处理:")
+                                            .font(.subheadline)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("\(totalCount) 个文件")
+                                            .font(.subheadline)
+                                            .fontWeight(.semibold)
+                                    }
+                                    
+                                    Divider()
+                                    
+                                    HStack {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundColor(.green)
+                                            Text("新上传:")
+                                                .font(.subheadline)
+                                        }
+                                        Spacer()
+                                        Text("\(successCount)")
+                                            .font(.subheadline)
+                                            .fontWeight(.semibold)
+                                            .foregroundColor(.green)
+                                    }
+                                    
+                                    HStack {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "checkmark.circle")
+                                                .font(.caption)
+                                                .foregroundColor(.blue)
+                                            Text("已存在:")
+                                                .font(.subheadline)
+                                        }
+                                        Spacer()
+                                        Text("\(existingCount)")
+                                            .font(.subheadline)
+                                            .fontWeight(.semibold)
+                                            .foregroundColor(.blue)
+                                    }
+                                    
+                                    if failedCount > 0 {
+                                        HStack {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption)
+                                                    .foregroundColor(.red)
+                                                Text("失败:")
+                                                    .font(.subheadline)
+                                            }
+                                            Spacer()
+                                            Text("\(failedCount)")
+                                                .font(.subheadline)
+                                                .fontWeight(.semibold)
+                                                .foregroundColor(.red)
+                                        }
+                                    }
+                                    
+                                    Divider()
+                                    
+                                    HStack {
+                                        Text("总成功:")
+                                            .font(.headline)
+                                            .foregroundColor(.primary)
+                                        Spacer()
+                                        Text("\(successCount + existingCount)")
+                                            .font(.headline)
+                                            .fontWeight(.bold)
+                                            .foregroundColor(.green)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                            }
+                            .padding()
+                            .background(Color.green.opacity(0.08))
+                            .cornerRadius(12)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(Color.green.opacity(0.3), lineWidth: 1)
+                            )
+                        }
+                        
                         Button(action: {
                             Task {
                                 await batchUpload()
@@ -625,7 +799,7 @@ struct ContentView: View {
                         }) {
                             HStack {
                                 Image(systemName: "icloud.and.arrow.up")
-                                Text("批量上传全部")
+                                Text("开始批量上传")
                             }
                             .font(.headline)
                             .foregroundColor(.white)
@@ -1149,6 +1323,68 @@ struct ContentView: View {
         }
     }
     
+    // 从自定义选择器直接加载PHAsset数组
+    private func loadAssetsDirectly(_ assets: [PHAsset]) async {
+        // 设置加载状态
+        isLoadingMedia = true
+        mediaItems.removeAll()
+        selectedPhotoItems.removeAll()
+        
+        let totalCount = assets.count
+        let startTime = Date()
+        print("📦 从自定义选择器加载，共选择 \(totalCount) 个文件")
+        
+        // 使用 TaskGroup 实现并发加载
+        let loadedItems = await withTaskGroup(of: MediaItem?.self) { group in
+            for asset in assets {
+                group.addTask {
+                    let fileName = self.getFileNameFromAsset(asset)
+                    return await self.loadMediaFromAssetFast(asset: asset, photoItem: nil, fileName: fileName)
+                }
+            }
+            
+            // 收集结果并更新进度
+            var results: [MediaItem] = []
+            var loadedCount = 0
+            
+            for await case let item? in group {
+                results.append(item)
+                loadedCount += 1
+                
+                // 更新UI进度
+                await MainActor.run {
+                    self.loadingProgress = "正在加载 \(loadedCount)/\(totalCount)"
+                }
+                
+                print("✅ 已加载 \(loadedCount)/\(totalCount)")
+            }
+            
+            return results
+        }
+        
+        // 更新媒体项列表
+        mediaItems = loadedItems
+        
+        // 完成加载，更新UI状态
+        isLoadingMedia = false
+        loadingProgress = ""
+        
+        // 性能统计
+        let elapsedTime = Date().timeIntervalSince(startTime)
+        let averageTime = totalCount > 0 ? elapsedTime / Double(totalCount) : 0
+        
+        print("📦 自定义选择器加载完成，共 \(mediaItems.count) 个文件")
+        print("⚡️ 性能统计：")
+        print("   - 实际耗时: \(String(format: "%.2f", elapsedTime))秒")
+        print("   - 平均每个: \(String(format: "%.3f", averageTime))秒")
+    }
+    
+    // 从PHAsset获取文件名
+    private func getFileNameFromAsset(_ asset: PHAsset) -> String {
+        let resources = PHAssetResource.assetResources(for: asset)
+        return resources.first?.originalFilename ?? "未知文件.jpg"
+    }
+    
     // 快速加载单个媒体的缩略图和元数据（并发版本 - 简化版）
     private func loadMediaThumbnailConcurrent(photoItem: PhotosPickerItem) async -> MediaItem? {
         let fileName = getFileName(from: photoItem)
@@ -1242,7 +1478,7 @@ struct ContentView: View {
     }
     
     // 从 PHAsset 快速加载元数据和缩略图（优化版本 - 使用缓存和统一元数据提取）
-    private func loadMediaFromAssetFast(asset: PHAsset, photoItem: PhotosPickerItem, fileName: String) async -> MediaItem? {
+    private func loadMediaFromAssetFast(asset: PHAsset, photoItem: PhotosPickerItem?, fileName: String) async -> MediaItem? {
         // 🔑 使用缓存优化的图片管理器
         let imageManager = cachingImageManager
         
@@ -1612,13 +1848,27 @@ struct ContentView: View {
         case .image:
             // 加载完整图片数据
             if let photoItem = item.photoPickerItem {
+                // 方案1：从 PhotoPickerItem 加载
                 if let data = try? await photoItem.loadTransferable(type: Data.self) {
                     item.data = data
                     item.isDataLoaded = true
-                    print("✅ 图片完整数据加载成功: \(data.count) 字节")
+                    print("✅ 图片完整数据加载成功（从 PhotoPickerItem）: \(data.count) 字节")
                 } else {
                     throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载图片数据"])
                 }
+            } else if let asset = item.asset {
+                // 方案2：从 PHAsset 加载（用于自定义选择器）
+                print("📥 从 PHAsset 加载图片数据: \(item.fileName)")
+                let imageData = await loadImageData(from: asset)
+                if let imageData = imageData {
+                    item.data = imageData
+                    item.isDataLoaded = true
+                    print("✅ 图片完整数据加载成功（从 PHAsset）: \(imageData.count) 字节")
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法从 PHAsset 加载图片数据"])
+                }
+            } else {
+                throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "缺少 PhotoPickerItem 或 PHAsset"])
             }
             
         case .video:
@@ -1627,13 +1877,27 @@ struct ContentView: View {
                 item.isDataLoaded = true
                 print("✅ 视频 URL 已存在，无需加载")
             } else if let photoItem = item.photoPickerItem {
+                // 方案1：从 PhotoPickerItem 加载
                 if let movie = try? await photoItem.loadTransferable(type: VideoTransferable.self) {
                     item.url = movie.url
                     item.isDataLoaded = true
-                    print("✅ 视频 URL 加载成功")
+                    print("✅ 视频 URL 加载成功（从 PhotoPickerItem）")
                 } else {
                     throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载视频数据"])
                 }
+            } else if let asset = item.asset {
+                // 方案2：从 PHAsset 加载（用于自定义选择器）
+                print("📥 从 PHAsset 加载视频 URL: \(item.fileName)")
+                let videoURL = await loadVideoURL(from: asset)
+                if let videoURL = videoURL {
+                    item.url = videoURL
+                    item.isDataLoaded = true
+                    print("✅ 视频 URL 加载成功（从 PHAsset）")
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法从 PHAsset 加载视频 URL"])
+                }
+            } else {
+                throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "缺少 PhotoPickerItem 或 PHAsset"])
             }
             
         case .livePhoto:
@@ -1651,6 +1915,45 @@ struct ContentView: View {
                     print("✅ Live Photo 完整数据加载成功（降级方案）")
                 } else {
                     throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载 Live Photo 数据"])
+                }
+            }
+        }
+    }
+    
+    // 从 PHAsset 加载图片数据
+    private func loadImageData(from asset: PHAsset) async -> Data? {
+        return await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            options.isSynchronous = false
+            
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                if let data = data {
+                    print("✅ 成功获取图片数据: \(data.count) 字节")
+                    continuation.resume(returning: data)
+                } else {
+                    print("❌ 无法获取图片数据")
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+    
+    // 从 PHAsset 加载视频 URL
+    private func loadVideoURL(from asset: PHAsset) async -> URL? {
+        return await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.deliveryMode = .automatic
+            options.isNetworkAccessAllowed = true
+            
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
+                if let urlAsset = avAsset as? AVURLAsset {
+                    print("✅ 成功获取视频 URL: \(urlAsset.url)")
+                    continuation.resume(returning: urlAsset.url)
+                } else {
+                    print("❌ 无法获取视频 URL")
+                    continuation.resume(returning: nil)
                 }
             }
         }
@@ -1800,6 +2103,9 @@ struct ContentView: View {
         isUploading = true
         uploadedCount = 0
         totalCount = mediaItems.count
+        successCount = 0
+        existingCount = 0
+        failedCount = 0
         
         print("🚀 开始批量上传，共 \(totalCount) 个文件，并发数: \(maxConcurrentUploads)")
         
@@ -1922,26 +2228,46 @@ struct ContentView: View {
                         // 设置不同的成功消息
                         if info.uploaded {
                             self.mediaItems[index].successMessage = "上传成功"
+                            self.successCount += 1
                             print("✅ 第 \(index + 1) 个文件上传成功")
                         } else {
                             self.mediaItems[index].successMessage = "文件已存在"
+                            self.existingCount += 1
                             print("⏭️ 第 \(index + 1) 个文件已存在，已跳过")
                         }
                         
                     case .failure(let error):
                         self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
                         self.mediaItems[index].uploadProgress = 0
+                        self.failedCount += 1
                         print("❌ 第 \(index + 1) 个文件上传失败: \(error.localizedDescription)")
                     }
                     
                     self.uploadedCount += 1
-                    print("📊 进度: \(self.uploadedCount)/\(self.totalCount)")
+                    let totalSuccess = self.successCount + self.existingCount
+                    print("📊 进度: \(self.uploadedCount)/\(self.totalCount) (成功: \(totalSuccess), 失败: \(self.failedCount))")
                 }
             }
         }
         
         isUploading = false
-        print("🎉 批量上传完成！成功: \(mediaItems.filter { $0.uploadStatus == .success }.count)/\(totalCount)")
+        
+        // 统计各种状态的文件数量
+        let successItems = mediaItems.filter { $0.uploadStatus == .success }
+        let newUploadedItems = successItems.filter { $0.successMessage == "上传成功" }
+        let existingItems = successItems.filter { $0.successMessage == "文件已存在" }
+        let failedItems = mediaItems.filter { 
+            if case .failed(_) = $0.uploadStatus { return true }
+            return false
+        }
+        
+        print("🎉 批量上传完成！")
+        print("   ✅ 总成功: \(successItems.count)/\(totalCount)")
+        print("   📤 新上传: \(newUploadedItems.count)")
+        print("   ⏭️ 已存在: \(existingItems.count)")
+        if failedItems.count > 0 {
+            print("   ❌ 失败: \(failedItems.count)")
+        }
         
         // 清理批量上传的临时 Live Photo 视频文件
         cleanupBatchTempFiles()
@@ -2769,5 +3095,290 @@ struct MediaItemRow: View {
                     .lineLimit(2)
             }
         }
+    }
+}
+
+// MARK: - CustomMediaPicker
+// 自定义媒体选择器，支持全选功能
+struct CustomMediaPicker: View {
+    @Environment(\.dismiss) private var dismiss
+    var onConfirm: ([PHAsset]) -> Void
+    
+    @State private var allAssets: [PHAsset] = []
+    @State private var selectedAssets: Set<String> = []
+    @State private var isLoading = false
+    @State private var thumbnails: [String: UIImage] = [:]
+    
+    private let imageManager = PHCachingImageManager()
+    private let thumbnailSize = CGSize(width: 200, height: 200)
+    
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                // 顶部统计信息
+                if !isLoading && !allAssets.isEmpty {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("相册共 \(allAssets.count) 个媒体")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            if selectedAssets.count > 0 {
+                                Text("已选择 \(selectedAssets.count) 个")
+                                    .font(.caption)
+                                    .foregroundColor(.blue)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color(.systemBackground))
+                    Divider()
+                }
+                
+                // 主内容区域
+                if isLoading {
+                    VStack(spacing: 16) {
+                        ProgressView()
+                            .scaleEffect(1.2)
+                        Text("加载媒体资源...")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                        Text("这可能需要一些时间...")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if allAssets.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 60))
+                            .foregroundColor(.gray)
+                        Text("相册中没有媒体")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    mediaGridView
+                }
+            }
+            .navigationTitle("选择媒体")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                }
+                
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button(selectedAssets.count == allAssets.count ? "取消全选" : "全选") {
+                            toggleSelectAll()
+                        }
+                        .disabled(allAssets.isEmpty)
+                        
+                        Button("完成") {
+                            confirmSelection()
+                        }
+                        .disabled(selectedAssets.isEmpty)
+                        .fontWeight(.semibold)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            loadAllAssets()
+        }
+    }
+    
+    private var mediaGridView: some View {
+        ScrollView {
+            LazyVGrid(columns: [
+                GridItem(.flexible(), spacing: 2),
+                GridItem(.flexible(), spacing: 2),
+                GridItem(.flexible(), spacing: 2)
+            ], spacing: 2) {
+                ForEach(allAssets, id: \.localIdentifier) { asset in
+                    MediaGridCell(
+                        asset: asset,
+                        thumbnail: thumbnails[asset.localIdentifier],
+                        isSelected: selectedAssets.contains(asset.localIdentifier)
+                    ) {
+                        toggleSelection(for: asset)
+                    }
+                }
+            }
+        }
+    }
+    
+    private func loadAllAssets() {
+        isLoading = true
+        
+        Task {
+            let fetchOptions = PHFetchOptions()
+            fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            
+            let fetchResult = PHAsset.fetchAssets(with: fetchOptions)
+            var assets: [PHAsset] = []
+            
+            fetchResult.enumerateObjects { asset, _, _ in
+                assets.append(asset)
+            }
+            
+            await MainActor.run {
+                self.allAssets = assets
+                self.isLoading = false
+            }
+            
+            // 批量预加载缩略图
+            await loadThumbnails(for: assets)
+        }
+    }
+    
+    private func loadThumbnails(for assets: [PHAsset]) async {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .fastFormat  // 使用 fastFormat 避免多次回调
+        options.isNetworkAccessAllowed = true
+        options.isSynchronous = false
+        
+        // 批量预加载前面的资源
+        imageManager.startCachingImages(
+            for: Array(assets.prefix(50)),
+            targetSize: thumbnailSize,
+            contentMode: .aspectFill,
+            options: options
+        )
+        
+        // 异步加载所有缩略图
+        for asset in assets {
+            await loadThumbnail(for: asset)
+        }
+    }
+    
+    private func loadThumbnail(for asset: PHAsset) async {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .fastFormat  // 使用 fastFormat 只返回一次
+        options.isNetworkAccessAllowed = true
+        options.isSynchronous = false
+        
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            imageManager.requestImage(
+                for: asset,
+                targetSize: thumbnailSize,
+                contentMode: .aspectFill,
+                options: options
+            ) { image, _ in
+                if let image = image {
+                    Task { @MainActor in
+                        self.thumbnails[asset.localIdentifier] = image
+                    }
+                }
+                // fastFormat 模式下只会调用一次回调
+                continuation.resume()
+            }
+        }
+    }
+    
+    private func toggleSelection(for asset: PHAsset) {
+        if selectedAssets.contains(asset.localIdentifier) {
+            selectedAssets.remove(asset.localIdentifier)
+        } else {
+            selectedAssets.insert(asset.localIdentifier)
+        }
+    }
+    
+    private func toggleSelectAll() {
+        if selectedAssets.count == allAssets.count {
+            // 取消全选
+            selectedAssets.removeAll()
+        } else {
+            // 全选
+            selectedAssets = Set(allAssets.map { $0.localIdentifier })
+        }
+    }
+    
+    private func confirmSelection() {
+        let selectedAssetsList = allAssets.filter { selectedAssets.contains($0.localIdentifier) }
+        onConfirm(selectedAssetsList)
+        dismiss()
+    }
+}
+
+// MARK: - MediaGridCell
+struct MediaGridCell: View {
+    let asset: PHAsset
+    let thumbnail: UIImage?
+    let isSelected: Bool
+    let onTap: () -> Void
+    
+    var body: some View {
+        Button(action: onTap) {
+            ZStack(alignment: .topTrailing) {
+                // 缩略图
+                Group {
+                    if let thumbnail = thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Rectangle()
+                            .fill(Color.gray.opacity(0.3))
+                            .overlay(
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            )
+                    }
+                }
+                .frame(width: UIScreen.main.bounds.width / 3 - 4, height: UIScreen.main.bounds.width / 3 - 4)
+                .clipped()
+                
+                // 媒体类型标识
+                VStack {
+                    Spacer()
+                    HStack {
+                        if asset.mediaType == .video {
+                            HStack(spacing: 2) {
+                                Image(systemName: "video.fill")
+                                    .font(.caption2)
+                                Text(formatDuration(asset.duration))
+                                    .font(.caption2)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.6))
+                            .clipShape(Capsule())
+                            .padding(4)
+                        }
+                        Spacer()
+                    }
+                }
+                
+                // 选中标识
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .blue : .white)
+                    .background(
+                        Circle()
+                            .fill(isSelected ? Color.white : Color.clear)
+                            .frame(width: 20, height: 20)
+                    )
+                    .padding(8)
+            }
+        }
+        .buttonStyle(PlainButtonStyle())
+        .overlay(
+            RoundedRectangle(cornerRadius: 0)
+                .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 3)
+        )
+    }
+    
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        let minutes = Int(duration) / 60
+        let seconds = Int(duration) % 60
+        return String(format: "%d:%02d", minutes, seconds)
     }
 }
