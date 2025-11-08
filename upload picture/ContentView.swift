@@ -10,9 +10,9 @@ class ThumbnailCache {
     private let cache = NSCache<NSString, UIImage>()
     
     init() {
-        // 设置缓存容量限制
-        cache.countLimit = 200  // 最多缓存200个缩略图
-        cache.totalCostLimit = 50 * 1024 * 1024  // 最多50MB内存
+        // 设置缓存容量限制（激进优化：进一步降低以防止内存溢出）
+        cache.countLimit = 50  // 最多缓存50个缩略图
+        cache.totalCostLimit = 15 * 1024 * 1024  // 最多15MB内存
     }
     
     func thumbnail(for identifier: String) -> UIImage? {
@@ -121,6 +121,26 @@ class UploadDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+// MARK: - 正在加载的文件信息（用于内存监控）
+struct LoadingFileInfo {
+    let fileName: String
+    let fileSize: Int64
+    let fileType: String  // "图片"、"视频"、"Live Photo"
+    let startTime: Date
+    
+    var formattedSize: String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: fileSize)
+    }
+    
+    var loadingDuration: String {
+        let duration = Date().timeIntervalSince(startTime)
+        return String(format: "%.1f秒", duration)
+    }
+}
+
 // MARK: - MediaItem 数据模型
 struct MediaItem: Identifiable {
     let id = UUID()
@@ -134,6 +154,7 @@ struct MediaItem: Identifiable {
     
     // 文件信息
     var fileName: String = ""  // 原始文件名
+    var fileSize: Int64 = 0  // 文件大小（字节）
     
     // Live Photo 相关数据
     var livePhotoImageData: Data?
@@ -224,15 +245,25 @@ struct ContentView: View {
     @State private var existingCount: Int = 0
     @State private var failedCount: Int = 0
     
+    // 🔥 文件存在性缓存（避免重复检查）
+    @State private var fileExistsCache: [String: Bool] = [:]
+    
+    // 📊 正在加载的文件监控（用于内存调试）
+    @State private var loadingFiles: [String: LoadingFileInfo] = [:]  // key: fileName, value: 文件信息
+    @State private var loadingFilesSnapshot: [LoadingFileInfo] = []  // UI 快照，定期更新以减少刷新
+    @State private var lastUIUpdateTime: Date = Date()  // 上次 UI 更新时间
+    
     // 加载状态
     @State private var isLoadingMedia: Bool = false
     @State private var loadingProgress: String = ""
     
     // 并发控制
-    @State private var maxConcurrentUploads: Int = 10  // 最大并发上传数，可调整
+    @State private var maxConcurrentUploads: Int = 5  // 最大并发上传数，可调整（激进优化：降低到3以防止内存溢出）
     
     // 🔑 缓存优化的图片管理器（比 PHImageManager.default() 更快）
     private let cachingImageManager = PHCachingImageManager()
+    
+    // 🔥 内存警告监听（已移除 init，改用 onAppear）
     
     // 替换为您的服务器上传接口URL
     private let serverURL = URL(string: "http://192.168.18.147:8082/image/upload")!
@@ -271,6 +302,10 @@ struct ContentView: View {
             }
         }
         .padding()
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            // 🔥 监听内存警告
+            handleMemoryWarning()
+        }
     }
     
     // MARK: - 单个上传视图
@@ -690,6 +725,69 @@ struct ContentView: View {
                             Text("并发数: \(maxConcurrentUploads)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
+                            
+                            // 📊 正在加载的文件列表（内存监控）- 使用快照避免频繁刷新
+                            if !loadingFilesSnapshot.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Divider()
+                                        .padding(.vertical, 4)
+                                    
+                                    HStack {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .foregroundColor(.orange)
+                                            .font(.caption)
+                                        Text("正在加载 (\(loadingFilesSnapshot.count)个文件)")
+                                            .font(.caption)
+                                            .fontWeight(.semibold)
+                                            .foregroundColor(.orange)
+                                        
+                                        Spacer()
+                                        
+                                        Text(getCurrentMemoryUsage())
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.orange.opacity(0.1))
+                                            .cornerRadius(4)
+                                    }
+                                    
+                                    ForEach(loadingFilesSnapshot, id: \.fileName) { info in
+                                        HStack(spacing: 8) {
+                                            Image(systemName: info.fileType == "视频" ? "video.fill" : (info.fileType == "图片" ? "photo.fill" : "livephoto"))
+                                                .font(.caption2)
+                                                .foregroundColor(.orange)
+                                            
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(info.fileName)
+                                                    .font(.caption2)
+                                                    .lineLimit(1)
+                                                
+                                                HStack(spacing: 6) {
+                                                    Text(info.formattedSize)
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                    
+                                                    Text("•")
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                    
+                                                    Text(info.loadingDuration)
+                                                        .font(.caption2)
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                            
+                                            Spacer()
+                                        }
+                                        .padding(.vertical, 2)
+                                        .padding(.horizontal, 8)
+                                        .background(Color.orange.opacity(0.05))
+                                        .cornerRadius(6)
+                                    }
+                                }
+                                .padding(.top, 8)
+                            }
                         }
                         .padding()
                         .background(Color.blue.opacity(0.05))
@@ -1512,10 +1610,10 @@ struct ContentView: View {
                     options.isSynchronous = false  // 🔑 异步模式，不阻塞
                     options.isNetworkAccessAllowed = true  // 🔥 允许从 iCloud 下载
                     
-                    // 🔑 使用小尺寸缩略图
+                    // 🔑 使用小尺寸缩略图（激进优化：100x100）
                     imageManager.requestImage(
                         for: asset,
-                        targetSize: CGSize(width: 200, height: 200),
+                        targetSize: CGSize(width: 100, height: 100),
                         contentMode: .aspectFill,
                         options: options
                     ) { image, info in
@@ -1559,7 +1657,7 @@ struct ContentView: View {
                     
                     imageManager.requestImage(
                         for: asset,
-                        targetSize: CGSize(width: 200, height: 200),
+                        targetSize: CGSize(width: 100, height: 100),
                         contentMode: .aspectFill,
                         options: options
                     ) { image, info in
@@ -1603,7 +1701,7 @@ struct ContentView: View {
                     
                     imageManager.requestImage(
                         for: asset,
-                        targetSize: CGSize(width: 200, height: 200),
+                        targetSize: CGSize(width: 100, height: 100),
                         contentMode: .aspectFill,
                         options: options
                     ) { image, info in
@@ -1647,7 +1745,7 @@ struct ContentView: View {
             
             cachingImageManager.requestImage(
                 for: asset,
-                targetSize: CGSize(width: 200, height: 200),
+                targetSize: CGSize(width: 100, height: 100),
                 contentMode: .aspectFill,
                 options: options
             ) { image, info in
@@ -1684,7 +1782,7 @@ struct ContentView: View {
                 // 🔑 使用 PHImageManagerMaximumSize 的缩略图版本
                 imageManager.requestImage(
                     for: asset,
-                    targetSize: CGSize(width: 200, height: 200),  // 小尺寸缩略图
+                    targetSize: CGSize(width: 100, height: 100),  // 小尺寸缩略图
                     contentMode: .aspectFill,
                     options: options
                 ) { image, info in
@@ -1732,7 +1830,7 @@ struct ContentView: View {
                 
                 imageManager.requestImage(
                     for: asset,
-                    targetSize: CGSize(width: 200, height: 200),
+                    targetSize: CGSize(width: 100, height: 100),
                     contentMode: .aspectFill,
                     options: options
                 ) { image, info in
@@ -1771,7 +1869,7 @@ struct ContentView: View {
                 
                 imageManager.requestImage(
                     for: asset,
-                    targetSize: CGSize(width: 200, height: 200),
+                    targetSize: CGSize(width: 100, height: 100),
                     contentMode: .aspectFill,
                     options: options
                 ) { image, info in
@@ -1842,7 +1940,55 @@ struct ContentView: View {
             return
         }
         
-        print("📥 开始加载完整数据: \(item.fileName)")
+        // 🔍 获取文件大小（用于监控）
+        var fileSize: Int64 = 0
+        if let asset = item.asset {
+            fileSize = await getAssetFileSize(asset: asset)
+        }
+        
+        // 📊 记录开始加载（用于内存监控）
+        let fileType = item.type == .image ? "图片" : (item.type == .video ? "视频" : "Live Photo")
+        let fileName = item.fileName  // 复制到局部变量，避免在闭包中捕获 inout 参数
+        let loadingInfo = LoadingFileInfo(
+            fileName: fileName,
+            fileSize: fileSize,
+            fileType: fileType,
+            startTime: Date()
+        )
+        
+        // 记录到监控列表
+        await MainActor.run {
+            loadingFiles[fileName] = loadingInfo
+            updateLoadingFilesSnapshot(force: true)  // 强制立即更新 UI
+        }
+        
+        // 打印到控制台
+        print("📥 开始加载完整数据: \(fileName) - 大小: \(loadingInfo.formattedSize)")
+        printLoadingStatus()
+        
+        // 确保无论成功或失败都清理（延迟一点确保UI能看到）
+        defer {
+            Task { @MainActor in
+                // 延迟 0.3 秒再清理，确保用户能看到 UI
+                try? await Task.sleep(nanoseconds: 300_000_000)  // 0.3 秒
+                self.loadingFiles.removeValue(forKey: fileName)
+                self.updateLoadingFilesSnapshot(force: true)
+                print("✅ 完成/取消加载: \(fileName)")
+            }
+        }
+        
+        // 🔥 视频文件大小限制检查（防止内存溢出）
+        if item.type == .video {
+            let maxVideoSize: Int64 = 1 * 1024 * 1024 * 1024/2  // 0.5GB
+            
+            // 检查文件大小
+            if fileSize > maxVideoSize {
+                let sizeInGB = Double(fileSize) / (1024.0 * 1024.0 * 1024.0)
+                let errorMsg = String(format: "视频文件过大(%.2fGB)，超过0.5GB限制，跳过上传", sizeInGB)
+                print("⚠️ \(errorMsg): \(fileName)")
+                throw NSError(domain: "FileSizeError", code: -2, userInfo: [NSLocalizedDescriptionKey: errorMsg])
+            }
+        }
         
         switch item.type {
         case .image:
@@ -1918,6 +2064,108 @@ struct ContentView: View {
                 }
             }
         }
+    }
+    
+    // 📊 更新加载文件快照（节流：最多每0.5秒更新一次UI）
+    private func updateLoadingFilesSnapshot(force: Bool = false) {
+        let now = Date()
+        let timeSinceLastUpdate = now.timeIntervalSince(lastUIUpdateTime)
+        
+        // 如果距离上次更新不到 0.5 秒，跳过更新（除非强制更新或列表为空）
+        guard force || timeSinceLastUpdate > 0.5 || loadingFiles.isEmpty else {
+            return
+        }
+        
+        lastUIUpdateTime = now
+        loadingFilesSnapshot = Array(loadingFiles.values.sorted { $0.startTime < $1.startTime })
+    }
+    
+    // 📊 打印当前正在加载的文件状态（用于内存调试）- 仅控制台输出
+    private func printLoadingStatusToConsole() {
+        guard !loadingFiles.isEmpty else {
+            return
+        }
+        
+        let totalSize = loadingFiles.values.reduce(0) { $0 + $1.fileSize }
+        let memoryUsage = getCurrentMemoryUsage()
+        
+        let separator = String(repeating: "=", count: 60)
+        print("\n" + separator)
+        print("📊 当前正在加载的文件 (\(loadingFiles.count)个) | 内存使用: \(memoryUsage)")
+        print(separator)
+        
+        // 按开始时间排序
+        let sortedFiles = loadingFiles.values.sorted { $0.startTime < $1.startTime }
+        
+        for (index, info) in sortedFiles.enumerated() {
+            print("  [\(index + 1)] \(info.fileType) | \(info.formattedSize) | \(info.loadingDuration) | \(info.fileName)")
+        }
+        
+        print("  总计加载中: \(formatFileSize(totalSize))")
+        print(separator + "\n")
+    }
+    
+    // 简化版：只打印关键信息，减少调用
+    private func printLoadingStatus() {
+        let count = loadingFiles.count
+        if count > 0 {
+            let memoryUsage = getCurrentMemoryUsage()
+            print("📊 正在加载 \(count) 个文件 | 内存: \(memoryUsage)")
+        }
+    }
+    
+    // 获取当前内存使用情况（使用 phys_footprint 获取更准确的内存占用）
+    private func getCurrentMemoryUsage() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(
+                    mach_task_self_,
+                    task_flavor_t(TASK_VM_INFO),
+                    $0,
+                    &count
+                )
+            }
+        }
+        
+        guard kerr == KERN_SUCCESS else {
+            return "未知"
+        }
+        
+        // 使用 phys_footprint 获取实际物理内存占用（更准确）
+        let usedMemory = Double(info.phys_footprint) / (1024.0 * 1024.0)  // MB
+        
+        if usedMemory > 1024 {
+            return String(format: "%.2f GB", usedMemory / 1024.0)
+        } else {
+            return String(format: "%.1f MB", usedMemory)
+        }
+    }
+    
+    // 获取PHAsset文件大小
+    private func getAssetFileSize(asset: PHAsset) async -> Int64 {
+        return await withCheckedContinuation { continuation in
+            let resources = PHAssetResource.assetResources(for: asset)
+            var totalSize: Int64 = 0
+            
+            for resource in resources {
+                if let unsignedSize = resource.value(forKey: "fileSize") as? Int64 {
+                    totalSize += unsignedSize
+                }
+            }
+            
+            continuation.resume(returning: totalSize)
+        }
+    }
+    
+    // 格式化文件大小
+    private func formatFileSize(_ size: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: size)
     }
     
     // 从 PHAsset 加载图片数据
@@ -2107,7 +2355,15 @@ struct ContentView: View {
         existingCount = 0
         failedCount = 0
         
+        // 🔥 清空文件存在性缓存
+        fileExistsCache.removeAll()
+        
         print("🚀 开始批量上传，共 \(totalCount) 个文件，并发数: \(maxConcurrentUploads)")
+        
+        // 🔥 内存优化：上传前主动清理内存
+        ThumbnailCache.shared.clearCache()
+        cachingImageManager.stopCachingImagesForAllAssets()
+        print("🧹 上传前清理内存")
         
         // 创建信号量控制并发数
         let semaphore = AsyncSemaphore(value: maxConcurrentUploads)
@@ -2156,7 +2412,14 @@ struct ContentView: View {
                             var updatableItem = currentItem
                             if !updatableItem.isDataLoaded {
                                 print("⏳ 延迟加载: 文件未上传，开始加载 \(updatableItem.fileName) 的完整数据")
+                                
+                                // 🔥 内存优化：加载前先释放缩略图
+                                await MainActor.run {
+                                    self.mediaItems[index].thumbnail = nil
+                                }
+                                
                                 try await self.loadFullData(for: &updatableItem)
+                                
                                 // 更新到主数组 - Swift 6 并发安全修复
                                 let loadedItem = updatableItem  // 创建常量避免捕获可变变量
                                 await MainActor.run {
@@ -2236,6 +2499,9 @@ struct ContentView: View {
                             print("⏭️ 第 \(index + 1) 个文件已存在，已跳过")
                         }
                         
+                        // 🔥 内存优化：立即释放已上传文件的数据
+                        self.releaseUploadedFileData(at: index)
+                        
                     case .failure(let error):
                         self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
                         self.mediaItems[index].uploadProgress = 0
@@ -2246,6 +2512,13 @@ struct ContentView: View {
                     self.uploadedCount += 1
                     let totalSuccess = self.successCount + self.existingCount
                     print("📊 进度: \(self.uploadedCount)/\(self.totalCount) (成功: \(totalSuccess), 失败: \(self.failedCount))")
+                    
+                    // 🔥 内存优化：每上传5个文件清理一次缓存（激进优化）
+                    if self.uploadedCount % 5 == 0 {
+                        ThumbnailCache.shared.clearCache()
+                        self.cachingImageManager.stopCachingImagesForAllAssets()
+                        print("🧹 已上传 \(self.uploadedCount) 个文件，清理缓存释放内存")
+                    }
                 }
             }
         }
@@ -2284,10 +2557,69 @@ struct ContentView: View {
         }
     }
     
+    // 🔥 内存优化：释放已上传文件的数据
+    private func releaseUploadedFileData(at index: Int) {
+        guard index < mediaItems.count else { return }
+        
+        // 释放图片数据
+        mediaItems[index].data = nil
+        
+        // 释放视频 URL（如果是临时文件）
+        if let url = mediaItems[index].url, 
+           url.path.contains(FileManager.default.temporaryDirectory.path) {
+            try? FileManager.default.removeItem(at: url)
+            mediaItems[index].url = nil
+        }
+        
+        // 释放 Live Photo 数据
+        mediaItems[index].livePhotoImageData = nil
+        if let videoURL = mediaItems[index].livePhotoVideoURL,
+           videoURL.path.contains(FileManager.default.temporaryDirectory.path) {
+            try? FileManager.default.removeItem(at: videoURL)
+            mediaItems[index].livePhotoVideoURL = nil
+        }
+        
+        // 🔥 激进优化：也释放缩略图以进一步减少内存
+        mediaItems[index].thumbnail = nil
+        
+        // 释放 PhotoPickerItem 和 PHAsset 引用
+        mediaItems[index].photoPickerItem = nil
+        mediaItems[index].asset = nil
+        
+        print("🧹 释放第 \(index + 1) 个文件的所有数据")
+    }
+    
+    // 🔥 处理内存警告
+    private func handleMemoryWarning() {
+        print("⚠️ 收到内存警告，开始释放内存...")
+        
+        // 1. 清空缩略图缓存
+        ThumbnailCache.shared.clearCache()
+        
+        // 2. 清空 PHCachingImageManager 的缓存
+        cachingImageManager.stopCachingImagesForAllAssets()
+        
+        // 3. 释放已上传成功的文件数据
+        for (index, item) in mediaItems.enumerated() {
+            if item.uploadStatus == .success {
+                releaseUploadedFileData(at: index)
+            }
+        }
+        
+        print("✅ 内存警告处理完成")
+    }
+    
     // MARK: - 文件存在性检查
     
     // 检查文件是否已存在于服务器
     private func checkFileExists(fileName: String, fileType: String) async throws -> Bool {
+        // 🔥 先检查缓存，避免重复请求
+        let cacheKey = "\(fileType)_\(fileName)"
+        if let cached = fileExistsCache[cacheKey] {
+            print("💾 使用缓存结果: \(fileName) - \(cached ? "已存在" : "不存在")")
+            return cached
+        }
+        
         print("🔍 检查文件是否已存在: \(fileName), 类型: \(fileType)")
         
         var request = URLRequest(url: checkFileExistsURL)
@@ -2321,6 +2653,10 @@ struct ContentView: View {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let exists = json["exists"] as? Bool {
             print("   ✅ 检查结果: 文件\(exists ? "已存在" : "不存在")")
+            
+            // 🔥 缓存结果，避免重复请求
+            fileExistsCache[cacheKey] = exists
+            
             return exists
         }
         
