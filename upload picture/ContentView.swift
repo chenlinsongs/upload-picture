@@ -391,7 +391,7 @@ class ServerDiscoveryManager: ObservableObject {
     }
     
     // 开始扫描局域网内的服务器
-    func startScanning(mode: ScanMode = .quick) {
+    func startScanning(mode: ScanMode = .quick, currentServerHost: String = "") {
         // 取消之前的扫描任务
         scanTask?.cancel()
         scanTask = nil
@@ -405,12 +405,12 @@ class ServerDiscoveryManager: ObservableObject {
         Task {
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
             
-            await startActualScanning(mode: mode)
+            await startActualScanning(mode: mode, currentServerHost: currentServerHost)
         }
     }
     
     // 实际执行扫描
-    private func startActualScanning(mode: ScanMode) async {
+    private func startActualScanning(mode: ScanMode, currentServerHost: String) async {
         scanTask = Task {
             await MainActor.run {
                 isScanning = true
@@ -470,13 +470,13 @@ class ServerDiscoveryManager: ObservableObject {
                 scanProgress = "开始扫描\(scanModeText)，共 \(totalScans) 个地址...\(warningMessage)"
             }
             
-            // 优化扫描顺序：先扫描常见IP和端口
+            // 优化扫描顺序：如果有已配置的服务器IP，优先扫描
             var sortedIPs = ipsToScan
-            // 如果包含特定IP，优先扫描（比如上次使用的IP）
-            if let index = sortedIPs.firstIndex(where: { $0.hasSuffix(".147") || $0.hasSuffix(".1") }) {
+            // 如果当前配置的serverHost在扫描列表中，优先扫描它
+            if !currentServerHost.isEmpty, let index = sortedIPs.firstIndex(of: currentServerHost) {
                 let priorityIP = sortedIPs.remove(at: index)
                 sortedIPs.insert(priorityIP, at: 0)
-                print("🎯 优先扫描: \(priorityIP)")
+                print("🎯 优先扫描已配置的服务器: \(priorityIP)")
             }
             
             // 使用并发扫描（带并发控制）- 每次扫描都创建新的信号量
@@ -832,21 +832,38 @@ struct ContentView: View {
     @State private var showServerSelection: Bool = false
     
     // 服务器配置 - 可手动指定或通过服务器发现自动获取
-    @State private var serverHost = "192.168.18.147"
-    @State private var serverPort = "8082"
+    @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
+    @State private var serverPort = "49153"  // 默认端口
     
     // 服务器上传接口URL（自动使用上面配置的IP和端口）
     private var serverURL: URL {
-        URL(string: "http://\(serverHost):\(serverPort)/image/upload")!
+        guard !serverHost.isEmpty else {
+            return URL(string: "http://localhost:49153/image/upload")! // 返回占位URL
+        }
+        return URL(string: "http://\(serverHost):\(serverPort)/image/upload")!
     }
     private var livePhotoUploadURL: URL {
-        URL(string: "http://\(serverHost):\(serverPort)/image/upload-livephoto")!
+        guard !serverHost.isEmpty else {
+            return URL(string: "http://localhost:49153/image/upload-livephoto")!
+        }
+        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-livephoto")!
     }
     private var videoUploadURL: URL {
-        URL(string: "http://\(serverHost):\(serverPort)/image/upload-video")!
+        guard !serverHost.isEmpty else {
+            return URL(string: "http://localhost:49153/image/upload-video")!
+        }
+        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-video")!
     }
     private var checkFileExistsURL: URL {
-        URL(string: "http://\(serverHost):\(serverPort)/image/check-exists")!
+        guard !serverHost.isEmpty else {
+            return URL(string: "http://localhost:49153/image/check-exists")!
+        }
+        return URL(string: "http://\(serverHost):\(serverPort)/image/check-exists")!
+    }
+    
+    // 检查服务器是否已配置
+    private var isServerConfigured: Bool {
+        !serverHost.isEmpty && !serverPort.isEmpty
     }
     
     var body: some View {
@@ -861,10 +878,14 @@ struct ContentView: View {
                         Text(server.computerName)
                             .font(.subheadline)
                             .foregroundColor(.green)
-                    } else {
-                        Text("未选择")
+                    } else if isServerConfigured {
+                        Text("手动配置")
                             .font(.subheadline)
-                            .foregroundColor(.gray)
+                            .foregroundColor(.orange)
+                    } else {
+                        Text("未配置")
+                            .font(.subheadline)
+                            .foregroundColor(.red)
                     }
                     
                     Spacer()
@@ -884,8 +905,8 @@ struct ContentView: View {
                     }
                 }
                 
-                if let server = selectedServer {
-                    Text("\(server.ipAddress):\(server.port)")
+                if isServerConfigured {
+                    Text("\(serverHost):\(serverPort)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -1166,6 +1187,14 @@ struct ContentView: View {
                     .cornerRadius(10)
                 }
                 .onChange(of: selectedPhotoItems) {
+                    // 重置上传状态，确保可以看到新选择的图片列表
+                    isUploading = false
+                    uploadedCount = 0
+                    totalCount = 0
+                    successCount = 0
+                    existingCount = 0
+                    failedCount = 0
+                    
                     Task {
                         await loadBatchMedia()
                     }
@@ -1187,6 +1216,14 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showCustomPicker) {
                 CustomMediaPicker { selectedAssets in
+                    // 重置上传状态，确保可以看到新选择的图片列表
+                    isUploading = false
+                    uploadedCount = 0
+                    totalCount = 0
+                    successCount = 0
+                    existingCount = 0
+                    failedCount = 0
+                    
                     Task {
                         await loadAssetsDirectly(selectedAssets)
                     }
@@ -3898,7 +3935,7 @@ struct ServerSelectionView: View {
                         
                         // 扫描按钮
                         Button(action: {
-                            serverDiscovery.startScanning(mode: scanMode)
+                            serverDiscovery.startScanning(mode: scanMode, currentServerHost: serverHost)
                         }) {
                             HStack {
                                 Image(systemName: "arrow.clockwise")
@@ -4081,11 +4118,18 @@ struct ServerSelectionView: View {
         testResult = ""
         
         Task {
-            // 测试192.168.18.147:49153
-            let testIP = "192.168.18.147"
-            let testPort = 49153
+            // 使用当前配置的服务器地址进行测试
+            let testIP = serverHost
+            guard let testPort = Int(serverPort) else {
+                await MainActor.run {
+                    testResult = "❌ 端口配置无效"
+                    isTesting = false
+                }
+                return
+            }
             
             print("🔗 开始测试连接: \(testIP):\(testPort)")
+            print("   当前配置: serverHost=\(serverHost), serverPort=\(serverPort)")
             
             if let serverInfo = await serverDiscovery.checkServer(ip: testIP, port: testPort) {
                 await MainActor.run {

@@ -16,7 +16,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1661"
             endingLineNumber = "1661"
-            landmarkName = "extractVideoInfo(from:)"
+            landmarkName = "loadSelectedPhoto()"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -32,7 +32,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1681"
             endingLineNumber = "1681"
-            landmarkName = "generateThumbnailLegacy(imageGenerator:)"
+            landmarkName = "extractVideoInfo(from:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -48,8 +48,8 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1704"
             endingLineNumber = "1704"
-            landmarkName = "extractResourcesViaAsset(assetIdentifier:)"
-            landmarkType = "7">
+            landmarkName = "ContentView"
+            landmarkType = "14">
          </BreakpointContent>
       </BreakpointProxy>
       <BreakpointProxy
