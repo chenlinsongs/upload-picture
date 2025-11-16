@@ -3158,7 +3158,16 @@ struct ContentView: View {
                             case .livePhoto:
                                 if let imageData = uploadItem.livePhotoImageData,
                                    let videoURL = uploadItem.livePhotoVideoURL {
-                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName)
+                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                        Task { @MainActor in
+                                            self.mediaItems[index].uploadProgress = progress
+                                            self.mediaItems[index].uploadSpeed = speed
+                                            self.mediaItems[index].uploadedSize = uploadedSize
+                                            self.mediaItems[index].totalSize = totalSize
+                                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                                            self.mediaItems[index].elapsedTime = elapsedTime
+                                        }
+                                    }
                                 } else {
                                     throw NSError(domain: "LivePhotoUpload", code: -1,
                                                 userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
@@ -3558,7 +3567,7 @@ struct ContentView: View {
     }
     
     // 上传单个 Live Photo（图片 + 视频）
-    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto") async throws {
+    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         guard let videoData = try? Data(contentsOf: videoURL) else {
             throw URLError(.cannotLoadFromNetwork)
         }
@@ -3599,11 +3608,44 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
+        // 如果提供了进度回调，使用自定义 session
+        if let progressHandler = progressHandler {
+            let delegate = UploadDelegate()
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            
+            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+                let uploadedSize = self.formatBytes(bytesSent)
+                let totalSize = self.formatBytes(totalBytes)
+                let elapsedTime = self.formatTimeInterval(elapsed)
+                
+                var speed = ""
+                var estimatedTime = ""
+                if elapsed > 0 {
+                    let speedValue = Double(bytesSent) / elapsed
+                    speed = "\(self.formatBytes(Int64(speedValue)))/s"
+                    
+                    let remainingBytes = totalBytes - bytesSent
+                    let remainingTime = Double(remainingBytes) / speedValue
+                    estimatedTime = self.formatTimeInterval(remainingTime)
+                }
+                
+                progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
+            }
+            
+            let (responseData, response) = try await session.upload(for: request, from: body)
+            session.finishTasksAndInvalidate()
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+        } else {
+            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
         }
         
         print("✅ Live Photo 上传成功: \(fileName)")
@@ -3759,7 +3801,32 @@ struct ContentView: View {
         // 数据通过 from: 参数传递
         
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            // 重置进度
+            uploadProgress = 0
+            
+            // 使用自定义 session 来显示进度
+            let delegate = UploadDelegate()
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            
+            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+                DispatchQueue.main.async {
+                    self.uploadProgress = progress
+                    
+                    let uploadedSize = self.formatBytes(bytesSent)
+                    let totalSize = self.formatBytes(totalBytes)
+                    
+                    if elapsed > 0 {
+                        let speedValue = Double(bytesSent) / elapsed
+                        let speed = "\(self.formatBytes(Int64(speedValue)))/s"
+                        self.uploadStatus = "上传中: \(uploadedSize)/\(totalSize) (\(Int(progress * 100))%) - \(speed)"
+                    } else {
+                        self.uploadStatus = "上传中: \(uploadedSize)/\(totalSize) (\(Int(progress * 100))%)"
+                    }
+                }
+            }
+            
+            let (data, response) = try await session.upload(for: request, from: body)
+            session.finishTasksAndInvalidate()
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
@@ -3771,9 +3838,11 @@ struct ContentView: View {
             let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
             print("✅ 完整Live Photo上传成功，服务器响应: \(responseString)")
             uploadStatus = "✅ 完整Live Photo上传成功！"
+            uploadProgress = 1.0
         } catch {
             print("❌ Live Photo上传失败: \(error.localizedDescription)")
             uploadStatus = "❌ Live Photo上传失败: \(error.localizedDescription)"
+            uploadProgress = 0
         }
     }
     
