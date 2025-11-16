@@ -266,10 +266,10 @@ struct ContentView: View {
     // 🔥 内存警告监听（已移除 init，改用 onAppear）
     
     // 替换为您的服务器上传接口URL
-    private let serverURL = URL(string: "http://192.168.18.147:8082/image/upload")!
-    private let livePhotoUploadURL = URL(string: "http://192.168.18.147:8082/image/upload-livephoto")!
-    private let videoUploadURL = URL(string: "http://192.168.18.147:8082/image/upload-video")!
-    private let checkFileExistsURL = URL(string: "http://192.168.18.147:8082/image/check-exists")!
+    private let serverURL = URL(string: "http://192.168.18.241:49153/image/upload")!
+    private let livePhotoUploadURL = URL(string: "http://192.168.18.241:49153/image/upload-livephoto")!
+    private let videoUploadURL = URL(string: "http://192.168.18.241:49153/image/upload-video")!
+    private let checkFileExistsURL = URL(string: "http://192.168.18.241:49153/image/check-exists")!
     
     var body: some View {
         VStack {
@@ -2461,7 +2461,16 @@ struct ContentView: View {
                             case .livePhoto:
                                 if let imageData = uploadItem.livePhotoImageData,
                                    let videoURL = uploadItem.livePhotoVideoURL {
-                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName)
+                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                        Task { @MainActor in
+                                            self.mediaItems[index].uploadProgress = progress
+                                            self.mediaItems[index].uploadSpeed = speed
+                                            self.mediaItems[index].uploadedSize = uploadedSize
+                                            self.mediaItems[index].totalSize = totalSize
+                                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                                            self.mediaItems[index].elapsedTime = elapsedTime
+                                        }
+                                    }
                                 } else {
                                     throw NSError(domain: "LivePhotoUpload", code: -1,
                                                 userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
@@ -2817,8 +2826,8 @@ struct ContentView: View {
         print("✅ 上传视频成功: \(filename)")
     }
     
-    // 上传单个 Live Photo（图片 + 视频）
-    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto") async throws {
+    // 上传单个 Live Photo（图片 + 视频）- 支持进度回调
+    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         guard let videoData = try? Data(contentsOf: videoURL) else {
             throw URLError(.cannotLoadFromNetwork)
         }
@@ -2859,14 +2868,49 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
+        // 如果提供了进度回调，使用自定义 session
+        if let progressHandler = progressHandler {
+            let delegate = UploadDelegate()
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            
+            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+                let uploadedSize = self.formatBytes(bytesSent)
+                let totalSize = self.formatBytes(totalBytes)
+                let elapsedTime = self.formatTimeInterval(elapsed)
+                
+                var speed = ""
+                var estimatedTime = ""
+                if elapsed > 0 {
+                    let speedValue = Double(bytesSent) / elapsed
+                    speed = "\(self.formatBytes(Int64(speedValue)))/s"
+                    
+                    let remainingBytes = totalBytes - bytesSent
+                    let remainingTime = Double(remainingBytes) / speedValue
+                    estimatedTime = self.formatTimeInterval(remainingTime)
+                }
+                
+                progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
+            }
+            
+            let (responseData, response) = try await session.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            
+            print("✅ Live Photo 上传成功: \(fileName)")
+        } else {
+            // 没有进度回调，使用默认 session
+            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            
+            print("✅ Live Photo 上传成功: \(fileName)")
         }
-        
-        print("✅ Live Photo 上传成功: \(fileName)")
     }
     
     // 异步上传图片函数
@@ -2968,7 +3012,7 @@ struct ContentView: View {
         }
     }
     
-    // 上传完整的 Live Photo（图片 + 视频）
+    // 上传完整的 Live Photo（图片 + 视频）- 带进度显示
     private func uploadCompleteLivePhoto() async {
         guard let imageData = self.imageData,
               let videoURL = self.livePhotoVideoURL else {
@@ -3015,11 +3059,35 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
-        // 数据通过 from: 参数传递
+        // 重置进度状态
+        uploadProgress = 0
+        uploadSpeed = ""
+        uploadedSize = ""
+        totalSize = ""
+        
+        // 使用自定义 session 来获取上传进度
+        let delegate = UploadDelegate()
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        
+        // 设置进度回调
+        delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+            self.uploadProgress = progress
+            self.uploadedSize = self.formatBytes(bytesSent)
+            self.totalSize = self.formatBytes(totalBytes)
+            
+            if elapsed > 0 {
+                let speedValue = Double(bytesSent) / elapsed
+                self.uploadSpeed = "\(self.formatBytes(Int64(speedValue)))/s"
+            }
+            
+            print("📊 Live Photo上传进度: \(Int(progress * 100))% (\(self.uploadedSize)/\(self.totalSize)) 速度: \(self.uploadSpeed)")
+        }
         
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            let (data, response) = try await session.upload(for: request, from: body)
+            
+            // 上传完成，设置进度为100%
+            uploadProgress = 1.0
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
@@ -3031,9 +3099,15 @@ struct ContentView: View {
             let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
             print("✅ 完整Live Photo上传成功，服务器响应: \(responseString)")
             uploadStatus = "✅ 完整Live Photo上传成功！"
+            
+            // 2秒后隐藏进度条
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self.uploadProgress = 0
+            }
         } catch {
             print("❌ Live Photo上传失败: \(error.localizedDescription)")
             uploadStatus = "❌ Live Photo上传失败: \(error.localizedDescription)"
+            uploadProgress = 0
         }
     }
     
