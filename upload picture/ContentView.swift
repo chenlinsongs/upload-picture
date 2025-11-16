@@ -55,7 +55,7 @@ class ServerDiscoveryManager: ObservableObject {
     private let portRange = 49153...49163  // 端口范围（10个端口）
     private var scanTask: Task<Void, Never>?
     private let maxScanHosts = 5000  // 最大扫描主机数（防止内存溢出）
-    private let maxConcurrentScans = 20  // 最大并发扫描数（避免网络拥堵）
+    private let maxConcurrentScans = 50  // 最大并发扫描数（加快扫描速度）
     
     enum ScanMode {
         case quick    // 快速扫描：当前IP附近的地址
@@ -332,7 +332,7 @@ class ServerDiscoveryManager: ObservableObject {
         guard let url = URL(string: urlString) else { return nil }
         
         var request = URLRequest(url: url)
-        request.timeoutInterval = 1  // 1秒超时（本地网络很快）
+        request.timeoutInterval = 0.5  // 500毫秒超时（快速扫描）
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         
@@ -479,13 +479,25 @@ class ServerDiscoveryManager: ObservableObject {
                 print("🎯 优先扫描已配置的服务器: \(priorityIP)")
             }
             
-            // 使用并发扫描（带并发控制）- 每次扫描都创建新的信号量
+            // 使用并发扫描（带并发控制）- 优先扫描49153端口
             let semaphore = AsyncSemaphore(value: maxConcurrentScans)
             print("🚦 创建新的信号量，并发数: \(maxConcurrentScans)")
+            print("🎯 扫描策略：优先扫描端口49153，逐端口扫描所有IP")
             
-            await withTaskGroup(of: ServerInfo?.self) { group in
-                for ip in sortedIPs {
-                    for port in portRange {
+            // 外层循环端口，内层循环IP - 优先扫描49153端口的所有IP
+            for port in portRange {
+                // 如果已经找到服务器且任务被取消，提前退出
+                if Task.isCancelled {
+                    break
+                }
+                
+                await MainActor.run {
+                    self.scanProgress = "正在扫描端口 \(port)... (\(scannedCount)/\(totalScans))"
+                }
+                print("🔍 开始扫描端口: \(port)")
+                
+                await withTaskGroup(of: ServerInfo?.self) { group in
+                    for ip in sortedIPs {
                         group.addTask {
                             // 等待信号量（控制并发数）
                             await semaphore.wait()
@@ -504,24 +516,34 @@ class ServerDiscoveryManager: ObservableObject {
                             await MainActor.run {
                                 scannedCount += 1
                                 if mode == .quick || scannedCount % 50 == 0 {
-                                    self.scanProgress = "扫描中... \(scannedCount)/\(totalScans)"
+                                    self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"
                                 }
                             }
                             
                             return result
                         }
                     }
-                }
-                
-                for await serverInfo in group {
-                    if let serverInfo = serverInfo {
-                        await MainActor.run {
-                            if !discoveredServers.contains(where: { $0.id == serverInfo.id && $0.port == serverInfo.port }) {
-                                discoveredServers.append(serverInfo)
-                                print("✅ 发现服务器: \(serverInfo.displayName)")
+                    
+                    for await serverInfo in group {
+                        if let serverInfo = serverInfo {
+                            await MainActor.run {
+                                if !discoveredServers.contains(where: { $0.id == serverInfo.id && $0.port == serverInfo.port }) {
+                                    discoveredServers.append(serverInfo)
+                                    print("✅ 发现服务器: \(serverInfo.displayName) (端口: \(port))")
+                                }
                             }
                         }
                     }
+                }
+                
+                // 如果在当前端口找到了服务器，记录日志
+                let serversOnThisPort = await MainActor.run { 
+                    discoveredServers.filter { $0.port == String(port) }
+                }
+                if !serversOnThisPort.isEmpty {
+                    print("✅ 端口 \(port) 找到 \(serversOnThisPort.count) 个服务器")
+                } else {
+                    print("⚪️ 端口 \(port) 未找到服务器")
                 }
             }
             
