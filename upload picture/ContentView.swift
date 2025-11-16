@@ -3,589 +3,6 @@ import PhotosUI // 导入 PhotosUI 框架
 import Photos // 导入 Photos 框架用于处理 Live Photo
 import AVFoundation // 导入 AVFoundation 用于处理视频
 import AVKit // 导入 AVKit 用于视频播放
-import SystemConfiguration // 用于获取网络信息
-import Combine // 导入 Combine 框架以支持 ObservableObject
-
-// MARK: - 服务器信息模型
-struct ServerInfo: Codable, Identifiable, Equatable {
-    let hostName: String
-    let userHome: String
-    let osVersion: String
-    let computerName: String
-    let success: Bool
-    let osArch: String
-    let ipAddress: String
-    let osName: String
-    let userName: String
-    let timestamp: Int64
-    
-    var id: String { ipAddress }
-    var port: String = ""  // 用于存储发现的端口（不参与JSON解析）
-    
-    // 自定义编码键，排除port字段
-    enum CodingKeys: String, CodingKey {
-        case hostName
-        case userHome
-        case osVersion
-        case computerName
-        case success
-        case osArch
-        case ipAddress
-        case osName
-        case userName
-        case timestamp
-    }
-    
-    // 显示名称
-    var displayName: String {
-        return "\(computerName) (\(ipAddress):\(port))"
-    }
-    
-    static func == (lhs: ServerInfo, rhs: ServerInfo) -> Bool {
-        return lhs.ipAddress == rhs.ipAddress && lhs.port == rhs.port
-    }
-}
-
-// MARK: - 服务器发现管理器
-class ServerDiscoveryManager: ObservableObject {
-    @Published var discoveredServers: [ServerInfo] = []
-    @Published var isScanning: Bool = false
-    @Published var scanProgress: String = ""
-    
-    private let portRange = 49153...49163  // 端口范围（10个端口）
-    private var scanTask: Task<Void, Never>?
-    private let maxScanHosts = 5000  // 最大扫描主机数（防止内存溢出）
-    private let maxConcurrentScans = 50  // 最大并发扫描数（加快扫描速度）
-    
-    enum ScanMode {
-        case quick    // 快速扫描：当前IP附近的地址
-        case full     // 完整扫描：整个子网
-    }
-    
-    // 网络接口信息结构
-    struct NetworkInterface {
-        let ipAddress: String
-        let subnetMask: String
-        let interfaceName: String
-        
-        // 判断是否是有效的局域网地址
-        var isValidLocalNetwork: Bool {
-            let components = ipAddress.split(separator: ".").compactMap { Int($0) }
-            guard components.count == 4 else { return false }
-            
-            let first = components[0]
-            let second = components[1]
-            
-            // 过滤掉链路本地地址 (169.254.x.x)
-            if first == 169 && second == 254 {
-                return false
-            }
-            
-            // 只保留私有IP地址
-            // 10.0.0.0 - 10.255.255.255 (10.0.0.0/8)
-            if first == 10 {
-                return true
-            }
-            
-            // 172.16.0.0 - 172.31.255.255 (172.16.0.0/12)
-            if first == 172 && (second >= 16 && second <= 31) {
-                return true
-            }
-            
-            // 192.168.0.0 - 192.168.255.255 (192.168.0.0/16)
-            if first == 192 && second == 168 {
-                return true
-            }
-            
-            return false
-        }
-        
-        // 计算该接口的主机数量
-        var hostCount: Int {
-            guard let maskInt = ServerDiscoveryManager.ipToUInt32(subnetMask) else { return 0 }
-            let hostBits = ~maskInt
-            return Int(hostBits) - 1  // 减去网络地址和广播地址
-        }
-    }
-    
-    // 将IP字符串转换为32位整数（静态方法）
-    static func ipToUInt32(_ ip: String) -> UInt32? {
-        let components = ip.split(separator: ".").compactMap { UInt32($0) }
-        guard components.count == 4 else { return nil }
-        return (components[0] << 24) | (components[1] << 16) | (components[2] << 8) | components[3]
-    }
-    
-    // 获取本地局域网IP列表及子网掩码
-    func getLocalNetworkInterfaces() -> [NetworkInterface] {
-        var interfaces: [NetworkInterface] = []
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        
-        guard getifaddrs(&ifaddr) == 0 else { return [] }
-        defer { freeifaddrs(ifaddr) }
-        
-        var ptr = ifaddr
-        while ptr != nil {
-            defer { ptr = ptr?.pointee.ifa_next }
-            
-            guard let interface = ptr?.pointee else { continue }
-            let addrFamily = interface.ifa_addr.pointee.sa_family
-            
-            // 只处理IPv4地址
-            if addrFamily == UInt8(AF_INET) {
-                let name = String(cString: interface.ifa_name)
-                
-                // 只获取WiFi和以太网接口（排除回环地址）
-                if name.starts(with: "en") || name.starts(with: "bridge") {
-                    // 获取IP地址
-                    var addr = interface.ifa_addr.pointee
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    
-                    if getnameinfo(&addr, socklen_t(interface.ifa_addr.pointee.sa_len),
-                                   &hostname, socklen_t(hostname.count),
-                                   nil, 0, NI_NUMERICHOST) == 0 {
-                        let ipAddress = String(cString: hostname)
-                        
-                        if !ipAddress.isEmpty && ipAddress != "127.0.0.1" {
-                            // 获取子网掩码
-                            var netmaskAddr = interface.ifa_netmask.pointee
-                            var netmaskHostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                            
-                            if getnameinfo(&netmaskAddr, socklen_t(interface.ifa_netmask.pointee.sa_len),
-                                           &netmaskHostname, socklen_t(netmaskHostname.count),
-                                           nil, 0, NI_NUMERICHOST) == 0 {
-                                let subnetMask = String(cString: netmaskHostname)
-                                
-                                let interface = NetworkInterface(
-                                    ipAddress: ipAddress,
-                                    subnetMask: subnetMask,
-                                    interfaceName: name
-                                )
-                                
-                                // 只保留有效的局域网接口
-                                if interface.isValidLocalNetwork {
-                                    interfaces.append(interface)
-                                    print("✅ 发现有效网络接口: \(name), IP: \(ipAddress), 子网掩码: \(subnetMask), 主机数: \(interface.hostCount)")
-                                } else {
-                                    print("⚠️  跳过无效接口: \(name), IP: \(ipAddress) (非局域网地址)")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return interfaces
-    }
-    
-    // 兼容旧接口
-    func getLocalNetworkIPs() -> [String] {
-        return getLocalNetworkInterfaces().map { $0.ipAddress }
-    }
-    
-    // 将IP字符串转换为32位整数
-    func ipToUInt32(_ ip: String) -> UInt32? {
-        let components = ip.split(separator: ".").compactMap { UInt32($0) }
-        guard components.count == 4 else { return nil }
-        return (components[0] << 24) | (components[1] << 16) | (components[2] << 8) | components[3]
-    }
-    
-    // 将32位整数转换为IP字符串
-    func uint32ToIP(_ value: UInt32) -> String {
-        let octet1 = (value >> 24) & 0xFF
-        let octet2 = (value >> 16) & 0xFF
-        let octet3 = (value >> 8) & 0xFF
-        let octet4 = value & 0xFF
-        return "\(octet1).\(octet2).\(octet3).\(octet4)"
-    }
-    
-    // 根据IP和子网掩码计算子网内的所有IP地址
-    func calculateSubnetIPs(ipAddress: String, subnetMask: String) -> [String] {
-        guard let ipInt = ServerDiscoveryManager.ipToUInt32(ipAddress),
-              let maskInt = ServerDiscoveryManager.ipToUInt32(subnetMask) else {
-            print("❌ 无效的IP或子网掩码")
-            return [ipAddress]
-        }
-        
-        // 计算网络地址（IP & Mask）
-        let networkAddress = ipInt & maskInt
-        
-        // 计算广播地址（网络地址 | ~Mask）
-        let broadcastAddress = networkAddress | ~maskInt
-        
-        // 计算主机数量
-        let hostCount = broadcastAddress - networkAddress - 1  // 排除网络地址和广播地址
-        
-        print("📊 子网信息:")
-        print("   IP地址: \(ipAddress)")
-        print("   子网掩码: \(subnetMask)")
-        print("   网络地址: \(uint32ToIP(networkAddress))")
-        print("   广播地址: \(uint32ToIP(broadcastAddress))")
-        print("   可用主机数: \(hostCount)")
-        
-        // 检查是否超过最大扫描数量
-        if hostCount > maxScanHosts {
-            print("⚠️  警告: 子网过大(\(hostCount)个主机)，限制为\(maxScanHosts)个主机")
-            // 只扫描部分IP（从当前IP附近开始）
-            let currentIP = ipInt
-            let halfRange = UInt32(maxScanHosts / 2)
-            let startIP = max(networkAddress + 1, currentIP > halfRange ? currentIP - halfRange : networkAddress + 1)
-            let endIP = min(broadcastAddress - 1, startIP + UInt32(maxScanHosts))
-            
-            var ips: [String] = []
-            for host in startIP...endIP {
-                ips.append(uint32ToIP(host))
-            }
-            return ips
-        }
-        
-        // 生成所有可用IP地址（排除网络地址和广播地址）
-        var ips: [String] = []
-        for host in (networkAddress + 1)..<broadcastAddress {
-            ips.append(uint32ToIP(host))
-        }
-        
-        return ips
-    }
-    
-    // 生成附近IP范围（快速扫描用）
-    func generateNearbyIPs(from interfaces: [NetworkInterface], range: Int = 50) -> [String] {
-        var allIPs = Set<String>()
-        
-        for interface in interfaces {
-            guard let ipInt = ServerDiscoveryManager.ipToUInt32(interface.ipAddress),
-                  let maskInt = ServerDiscoveryManager.ipToUInt32(interface.subnetMask) else {
-                continue
-            }
-            
-            // 计算网络地址和广播地址
-            let networkAddress = ipInt & maskInt
-            let broadcastAddress = networkAddress | ~maskInt
-            
-            // 计算当前IP前后各range个地址
-            let startIP = max(networkAddress + 1, ipInt > UInt32(range) ? ipInt - UInt32(range) : networkAddress + 1)
-            let endIP = min(broadcastAddress - 1, ipInt + UInt32(range))
-            
-            print("📍 快速扫描: \(interface.ipAddress) 附近 ±\(range)个地址")
-            print("   扫描范围: \(uint32ToIP(startIP)) - \(uint32ToIP(endIP))")
-            
-            for host in startIP...endIP {
-                allIPs.insert(uint32ToIP(host))
-            }
-        }
-        
-        return Array(allIPs)
-    }
-    
-    // 生成局域网IP范围（根据子网掩码智能计算）
-    func generateNetworkIPs(from interfaces: [NetworkInterface]) -> [String] {
-        var allIPs = Set<String>()
-        
-        // 先计算总数
-        let totalHosts = interfaces.reduce(0) { $0 + $1.hostCount }
-        
-        if totalHosts > maxScanHosts {
-            print("⚠️  警告: 所有接口总共 \(totalHosts) 个主机，超过限制 \(maxScanHosts)")
-            print("⚠️  将优先扫描第一个接口附近的IP地址")
-        }
-        
-        for interface in interfaces {
-            let subnetIPs = calculateSubnetIPs(
-                ipAddress: interface.ipAddress,
-                subnetMask: interface.subnetMask
-            )
-            allIPs.formUnion(subnetIPs)
-            
-            // 如果已经达到最大数量，停止添加
-            if allIPs.count >= maxScanHosts {
-                print("⚠️  已达到最大扫描数量 \(maxScanHosts)，停止添加更多IP")
-                break
-            }
-        }
-        
-        return Array(allIPs)
-    }
-    
-    // 兼容旧接口（扫描相邻的多个C类网段）
-    func generateNetworkIPs(from baseIP: String) -> [String] {
-        let components = baseIP.split(separator: ".").map { String($0) }
-        guard components.count == 4, let thirdOctet = Int(components[2]) else { return [baseIP] }
-        
-        let prefix = "\(components[0]).\(components[1])"
-        var ips: [String] = []
-        
-        // 扫描相邻的5个C类网段（当前段±2），覆盖更大范围
-        let rangeStart = max(0, thirdOctet - 2)
-        let rangeEnd = min(255, thirdOctet + 2)
-        
-        for thirdPart in rangeStart...rangeEnd {
-            for fourthPart in 1...254 {
-                ips.append("\(prefix).\(thirdPart).\(fourthPart)")
-            }
-        }
-        
-        return ips
-    }
-    
-    // 检查服务器是否存活
-    func checkServer(ip: String, port: Int) async -> ServerInfo? {
-        let urlString = "http://\(ip):\(port)/image/server-info"
-        guard let url = URL(string: urlString) else { return nil }
-        
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 0.5  // 500毫秒超时（快速扫描）
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            
-            // 打印详细的响应信息
-            if ip == "192.168.18.147" {
-                print("📡 收到服务器响应:")
-                print("   URL: \(urlString)")
-                print("   数据大小: \(data.count) 字节")
-                if let responseString = String(data: data, encoding: .utf8) {
-                    print("   响应内容: \(responseString)")
-                }
-            }
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                print("❌ 响应类型错误")
-                return nil
-            }
-            
-            print("   HTTP状态码: \(httpResponse.statusCode)")
-            
-            guard httpResponse.statusCode == 200 else {
-                print("❌ HTTP状态码不是200")
-                return nil
-            }
-            
-            // 尝试解析JSON
-            var serverInfo: ServerInfo
-            do {
-                serverInfo = try JSONDecoder().decode(ServerInfo.self, from: data)
-            } catch {
-                print("❌ JSON解析失败: \(error)")
-                if let jsonString = String(data: data, encoding: .utf8) {
-                    print("   原始JSON: \(jsonString)")
-                }
-                return nil
-            }
-            
-            serverInfo.port = String(port)
-            
-            // 成功找到服务器，打印详细信息
-            print("🎉 成功连接服务器: \(ip):\(port)")
-            print("   服务器名称: \(serverInfo.computerName)")
-            
-            return serverInfo
-        } catch {
-            // 只在特定IP打印错误（避免日志过多）
-            if ip == "192.168.18.147" {
-                print("❌ 连接 \(ip):\(port) 失败: \(error.localizedDescription)")
-                print("   错误详情: \(error)")
-            }
-            return nil
-        }
-    }
-    
-    // 开始扫描局域网内的服务器
-    func startScanning(mode: ScanMode = .quick, currentServerHost: String = "") {
-        // 取消之前的扫描任务
-        scanTask?.cancel()
-        scanTask = nil
-        
-        // 重置状态
-        discoveredServers = []
-        isScanning = false
-        scanProgress = ""
-        
-        // 短暂延迟，确保之前的任务完全取消
-        Task {
-            try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒
-            
-            await startActualScanning(mode: mode, currentServerHost: currentServerHost)
-        }
-    }
-    
-    // 实际执行扫描
-    private func startActualScanning(mode: ScanMode, currentServerHost: String) async {
-        scanTask = Task {
-            await MainActor.run {
-                isScanning = true
-                discoveredServers = []
-                scanProgress = "正在获取本地网络信息..."
-            }
-            
-            print("🔍 开始扫描 - 模式: \(mode == .quick ? "快速" : "完整")")
-            
-            // 获取本地网络接口信息（包含IP和子网掩码）
-            let interfaces = getLocalNetworkInterfaces()
-            guard !interfaces.isEmpty else {
-                await MainActor.run {
-                    isScanning = false
-                    scanProgress = "无法获取本地网络信息"
-                }
-                return
-            }
-            
-            print("🔍 发现 \(interfaces.count) 个网络接口")
-            for interface in interfaces {
-                print("   \(interface.interfaceName): \(interface.ipAddress)/\(interface.subnetMask)")
-            }
-            
-            // 根据模式选择要扫描的IP列表
-            var ipsToScan: [String] = []
-            var warningMessage = ""
-            
-            switch mode {
-            case .quick:
-                // 快速扫描：扫描当前IP附近的地址
-                ipsToScan = generateNearbyIPs(from: interfaces, range: 50)
-                print("🔍 快速扫描模式：扫描iPhone IP附近的地址")
-            case .full:
-                // 完整扫描：根据子网掩码扫描整个子网
-                let totalHosts = interfaces.reduce(0) { $0 + $1.hostCount }
-                ipsToScan = generateNetworkIPs(from: interfaces)
-                print("🔍 完整扫描模式：根据子网掩码扫描整个子网")
-                
-                if totalHosts > maxScanHosts {
-                    warningMessage = "（子网过大，已限制扫描范围）"
-                }
-            }
-            
-            let totalScans = ipsToScan.count * portRange.count
-            var scannedCount = 0
-            
-            let scanModeText = mode == .quick ? "附近地址" : "整个子网"
-            
-            print("📊 扫描参数:")
-            print("   IP数量: \(ipsToScan.count)")
-            print("   端口数量: \(portRange.count)")
-            print("   总扫描数: \(totalScans)")
-            print("   最大并发: \(maxConcurrentScans)")
-            
-            await MainActor.run {
-                scanProgress = "开始扫描\(scanModeText)，共 \(totalScans) 个地址...\(warningMessage)"
-            }
-            
-            // 优化扫描顺序：如果有已配置的服务器IP，优先扫描
-            var sortedIPs = ipsToScan
-            // 如果当前配置的serverHost在扫描列表中，优先扫描它
-            if !currentServerHost.isEmpty, let index = sortedIPs.firstIndex(of: currentServerHost) {
-                let priorityIP = sortedIPs.remove(at: index)
-                sortedIPs.insert(priorityIP, at: 0)
-                print("🎯 优先扫描已配置的服务器: \(priorityIP)")
-            }
-            
-            // 使用并发扫描（带并发控制）- 优先扫描49153端口
-            let semaphore = AsyncSemaphore(value: maxConcurrentScans)
-            print("🚦 创建新的信号量，并发数: \(maxConcurrentScans)")
-            print("🎯 扫描策略：优先扫描端口49153，逐端口扫描所有IP")
-            
-            // 外层循环端口，内层循环IP - 优先扫描49153端口的所有IP
-            for port in portRange {
-                // 如果已经找到服务器且任务被取消，提前退出
-                if Task.isCancelled {
-                    break
-                }
-                
-                await MainActor.run {
-                    self.scanProgress = "正在扫描端口 \(port)... (\(scannedCount)/\(totalScans))"
-                }
-                print("🔍 开始扫描端口: \(port)")
-                
-                await withTaskGroup(of: ServerInfo?.self) { group in
-                    for ip in sortedIPs {
-                        group.addTask {
-                            // 等待信号量（控制并发数）
-                            await semaphore.wait()
-                            
-                            // 如果任务被取消，释放信号量后返回
-                            if Task.isCancelled {
-                                await semaphore.signal()
-                                return nil
-                            }
-                            
-                            let result = await self.checkServer(ip: ip, port: port)
-                            
-                            // 释放信号量
-                            await semaphore.signal()
-                            
-                            await MainActor.run {
-                                scannedCount += 1
-                                if mode == .quick || scannedCount % 50 == 0 {
-                                    self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"
-                                }
-                            }
-                            
-                            return result
-                        }
-                    }
-                    
-                    for await serverInfo in group {
-                        if let serverInfo = serverInfo {
-                            await MainActor.run {
-                                if !discoveredServers.contains(where: { $0.id == serverInfo.id && $0.port == serverInfo.port }) {
-                                    discoveredServers.append(serverInfo)
-                                    print("✅ 发现服务器: \(serverInfo.displayName) (端口: \(port))")
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                // 如果在当前端口找到了服务器，记录日志
-                let serversOnThisPort = await MainActor.run { 
-                    discoveredServers.filter { $0.port == String(port) }
-                }
-                if !serversOnThisPort.isEmpty {
-                    print("✅ 端口 \(port) 找到 \(serversOnThisPort.count) 个服务器")
-                } else {
-                    print("⚪️ 端口 \(port) 未找到服务器")
-                }
-            }
-            
-            await MainActor.run {
-                isScanning = false
-                if discoveredServers.isEmpty {
-                    scanProgress = "未发现可用服务器"
-                    print("❌ 扫描完成：未发现服务器")
-                } else {
-                    scanProgress = "发现 \(discoveredServers.count) 个服务器"
-                    print("✅ 扫描完成：发现 \(discoveredServers.count) 个服务器")
-                }
-            }
-            
-            print("🏁 扫描任务结束")
-        }
-    }
-    
-    // 停止扫描
-    func stopScanning() {
-        scanTask?.cancel()
-        isScanning = false
-        scanProgress = "扫描已停止"
-    }
-    
-    // 触发本地网络权限请求
-    func triggerLocalNetworkPermission() {
-        Task {
-            // 尝试连接本地地址以触发权限弹窗
-            let testURL = URL(string: "http://224.0.0.251:5353")!  // mDNS地址
-            var request = URLRequest(url: testURL)
-            request.timeoutInterval = 0.1
-            
-            do {
-                _ = try await URLSession.shared.data(for: request)
-            } catch {
-                // 预期会失败，但会触发权限弹窗
-                print("本地网络权限已触发")
-            }
-        }
-    }
-}
 
 // MARK: - 缩略图缓存（提升加载速度）
 class ThumbnailCache {
@@ -848,98 +265,14 @@ struct ContentView: View {
     
     // 🔥 内存警告监听（已移除 init，改用 onAppear）
     
-    // 服务器发现相关状态
-    @StateObject private var serverDiscovery = ServerDiscoveryManager()
-    @State private var selectedServer: ServerInfo?
-    @State private var showServerSelection: Bool = false
-    
-    // 服务器配置 - 可手动指定或通过服务器发现自动获取
-    @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
-    @State private var serverPort = "49153"  // 默认端口
-    
-    // 服务器上传接口URL（自动使用上面配置的IP和端口）
-    private var serverURL: URL {
-        guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload")! // 返回占位URL
-        }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload")!
-    }
-    private var livePhotoUploadURL: URL {
-        guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload-livephoto")!
-        }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-livephoto")!
-    }
-    private var videoUploadURL: URL {
-        guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload-video")!
-        }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-video")!
-    }
-    private var checkFileExistsURL: URL {
-        guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/check-exists")!
-        }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/check-exists")!
-    }
-    
-    // 检查服务器是否已配置
-    private var isServerConfigured: Bool {
-        !serverHost.isEmpty && !serverPort.isEmpty
-    }
+    // 替换为您的服务器上传接口URL
+    private let serverURL = URL(string: "http://192.168.18.241:49153/image/upload")!
+    private let livePhotoUploadURL = URL(string: "http://192.168.18.241:49153/image/upload-livephoto")!
+    private let videoUploadURL = URL(string: "http://192.168.18.241:49153/image/upload-video")!
+    private let checkFileExistsURL = URL(string: "http://192.168.18.241:49153/image/check-exists")!
     
     var body: some View {
         VStack {
-            // 服务器选择区域
-            VStack(spacing: 10) {
-                HStack {
-                    Text("📡 服务器:")
-                        .font(.headline)
-                    
-                    if let server = selectedServer {
-                        Text(server.computerName)
-                            .font(.subheadline)
-                            .foregroundColor(.green)
-                    } else if isServerConfigured {
-                        Text("手动配置")
-                            .font(.subheadline)
-                            .foregroundColor(.orange)
-                    } else {
-                        Text("未配置")
-                            .font(.subheadline)
-                            .foregroundColor(.red)
-                    }
-                    
-                    Spacer()
-                    
-                    Button(action: {
-                        showServerSelection = true
-                    }) {
-                        HStack {
-                            Image(systemName: "server.rack")
-                            Text("选择服务器")
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.blue)
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
-                    }
-                }
-                
-                if isServerConfigured {
-                    Text("\(serverHost):\(serverPort)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding()
-            .background(Color.gray.opacity(0.1))
-            .cornerRadius(10)
-            .padding(.horizontal)
-            
-            Divider()
-            
             // 模式切换
             Picker("上传模式", selection: $isBatchMode) {
                 Text("单个上传").tag(false)
@@ -972,15 +305,6 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             // 🔥 监听内存警告
             handleMemoryWarning()
-        }
-        .sheet(isPresented: $showServerSelection) {
-            ServerSelectionView(
-                serverDiscovery: serverDiscovery,
-                selectedServer: $selectedServer,
-                serverHost: $serverHost,
-                serverPort: $serverPort,
-                isPresented: $showServerSelection
-            )
         }
     }
     
@@ -1209,14 +533,6 @@ struct ContentView: View {
                     .cornerRadius(10)
                 }
                 .onChange(of: selectedPhotoItems) {
-                    // 重置上传状态，确保可以看到新选择的图片列表
-                    isUploading = false
-                    uploadedCount = 0
-                    totalCount = 0
-                    successCount = 0
-                    existingCount = 0
-                    failedCount = 0
-                    
                     Task {
                         await loadBatchMedia()
                     }
@@ -1238,14 +554,6 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showCustomPicker) {
                 CustomMediaPicker { selectedAssets in
-                    // 重置上传状态，确保可以看到新选择的图片列表
-                    isUploading = false
-                    uploadedCount = 0
-                    totalCount = 0
-                    successCount = 0
-                    existingCount = 0
-                    failedCount = 0
-                    
                     Task {
                         await loadAssetsDirectly(selectedAssets)
                     }
@@ -3051,11 +2359,6 @@ struct ContentView: View {
         fileExistsCache.removeAll()
         
         print("🚀 开始批量上传，共 \(totalCount) 个文件，并发数: \(maxConcurrentUploads)")
-        print("📡 当前服务器配置: \(serverHost):\(serverPort)")
-        print("📡 图片上传URL: \(serverURL.absoluteString)")
-        print("📡 视频上传URL: \(videoUploadURL.absoluteString)")
-        print("📡 LivePhoto上传URL: \(livePhotoUploadURL.absoluteString)")
-        print("📡 文件检查URL: \(checkFileExistsURL.absoluteString)")
         
         // 🔥 内存优化：上传前主动清理内存
         ThumbnailCache.shared.clearCache()
@@ -3158,7 +2461,16 @@ struct ContentView: View {
                             case .livePhoto:
                                 if let imageData = uploadItem.livePhotoImageData,
                                    let videoURL = uploadItem.livePhotoVideoURL {
-                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName)
+                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                        Task { @MainActor in
+                                            self.mediaItems[index].uploadProgress = progress
+                                            self.mediaItems[index].uploadSpeed = speed
+                                            self.mediaItems[index].uploadedSize = uploadedSize
+                                            self.mediaItems[index].totalSize = totalSize
+                                            self.mediaItems[index].estimatedTimeRemaining = estimatedTime
+                                            self.mediaItems[index].elapsedTime = elapsedTime
+                                        }
+                                    }
                                 } else {
                                     throw NSError(domain: "LivePhotoUpload", code: -1,
                                                 userInfo: [NSLocalizedDescriptionKey: "Live Photo 数据不完整"])
@@ -3318,13 +2630,10 @@ struct ContentView: View {
         }
         
         print("🔍 检查文件是否已存在: \(fileName), 类型: \(fileType)")
-        print("   检查URL: \(checkFileExistsURL.absoluteString)")
-        print("   当前服务器配置: \(serverHost):\(serverPort)")
         
         var request = URLRequest(url: checkFileExistsURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 10  // 10秒超时
         
         // 构建请求体
         let requestBody: [String: String] = [
@@ -3334,23 +2643,9 @@ struct ContentView: View {
         
         request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
         
-        print("   发送检查请求...")
-        
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await URLSession.shared.data(for: request)
-            print("   ✅ 收到响应")
-        } catch {
-            print("   ❌ 网络请求失败: \(error.localizedDescription)")
-            if let urlError = error as? URLError {
-                print("   错误代码: \(urlError.code.rawValue)")
-                print("   错误详情: \(urlError)")
-            }
-            throw error
-        }
+        let (data, response) = try await URLSession.shared.data(for: request)
         
         guard let httpResponse = response as? HTTPURLResponse else {
-            print("   ❌ 响应类型无效")
             throw NSError(domain: "CheckError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的响应"])
         }
         
@@ -3385,14 +2680,11 @@ struct ContentView: View {
         let actualFileName = fileName.isEmpty ? "image_\(UUID().uuidString.prefix(8)).jpg" : fileName
         
         print("📤 准备上传图片: \(actualFileName), 大小: \(data.count) 字节")
-        print("   上传URL: \(serverURL.absoluteString)")
-        print("   当前服务器配置: \(serverHost):\(serverPort)")
         
         let boundary = UUID().uuidString
         var request = URLRequest(url: serverURL)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 60  // 60秒超时
         
         // 确定文件扩展名和 Content-Type
         let ext = (actualFileName as NSString).pathExtension.lowercased()
@@ -3432,31 +2724,8 @@ struct ContentView: View {
         
         print("   请求体大小: \(body.count) 字节")
         print("   上传URL: \(serverURL)")
-        print("   开始上传...")
         
-        let (responseData, response): (Data, URLResponse)
-        do {
-            (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
-            print("   ✅ 上传完成，收到响应")
-        } catch {
-            print("   ❌ 上传失败: \(error.localizedDescription)")
-            if let urlError = error as? URLError {
-                print("   错误代码: \(urlError.code.rawValue)")
-                switch urlError.code {
-                case .timedOut:
-                    print("   原因: 请求超时")
-                case .cannotConnectToHost:
-                    print("   原因: 无法连接到服务器")
-                case .networkConnectionLost:
-                    print("   原因: 网络连接丢失")
-                case .notConnectedToInternet:
-                    print("   原因: 未连接到网络")
-                default:
-                    print("   错误详情: \(urlError)")
-                }
-            }
-            throw error
-        }
+        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
         
         // 详细的响应日志
         if let httpResponse = response as? HTTPURLResponse {
@@ -3557,8 +2826,8 @@ struct ContentView: View {
         print("✅ 上传视频成功: \(filename)")
     }
     
-    // 上传单个 Live Photo（图片 + 视频）
-    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto") async throws {
+    // 上传单个 Live Photo（图片 + 视频）- 支持进度回调
+    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         guard let videoData = try? Data(contentsOf: videoURL) else {
             throw URLError(.cannotLoadFromNetwork)
         }
@@ -3599,14 +2868,49 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
+        // 如果提供了进度回调，使用自定义 session
+        if let progressHandler = progressHandler {
+            let delegate = UploadDelegate()
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            
+            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+                let uploadedSize = self.formatBytes(bytesSent)
+                let totalSize = self.formatBytes(totalBytes)
+                let elapsedTime = self.formatTimeInterval(elapsed)
+                
+                var speed = ""
+                var estimatedTime = ""
+                if elapsed > 0 {
+                    let speedValue = Double(bytesSent) / elapsed
+                    speed = "\(self.formatBytes(Int64(speedValue)))/s"
+                    
+                    let remainingBytes = totalBytes - bytesSent
+                    let remainingTime = Double(remainingBytes) / speedValue
+                    estimatedTime = self.formatTimeInterval(remainingTime)
+                }
+                
+                progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
+            }
+            
+            let (responseData, response) = try await session.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            
+            print("✅ Live Photo 上传成功: \(fileName)")
+        } else {
+            // 没有进度回调，使用默认 session
+            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            
+            print("✅ Live Photo 上传成功: \(fileName)")
         }
-        
-        print("✅ Live Photo 上传成功: \(fileName)")
     }
     
     // 异步上传图片函数
@@ -3708,7 +3012,7 @@ struct ContentView: View {
         }
     }
     
-    // 上传完整的 Live Photo（图片 + 视频）
+    // 上传完整的 Live Photo（图片 + 视频）- 带进度显示
     private func uploadCompleteLivePhoto() async {
         guard let imageData = self.imageData,
               let videoURL = self.livePhotoVideoURL else {
@@ -3755,11 +3059,35 @@ struct ContentView: View {
         // 添加结束边界
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         
-        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
-        // 数据通过 from: 参数传递
+        // 重置进度状态
+        uploadProgress = 0
+        uploadSpeed = ""
+        uploadedSize = ""
+        totalSize = ""
+        
+        // 使用自定义 session 来获取上传进度
+        let delegate = UploadDelegate()
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        
+        // 设置进度回调
+        delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
+            self.uploadProgress = progress
+            self.uploadedSize = self.formatBytes(bytesSent)
+            self.totalSize = self.formatBytes(totalBytes)
+            
+            if elapsed > 0 {
+                let speedValue = Double(bytesSent) / elapsed
+                self.uploadSpeed = "\(self.formatBytes(Int64(speedValue)))/s"
+            }
+            
+            print("📊 Live Photo上传进度: \(Int(progress * 100))% (\(self.uploadedSize)/\(self.totalSize)) 速度: \(self.uploadSpeed)")
+        }
         
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            let (data, response) = try await session.upload(for: request, from: body)
+            
+            // 上传完成，设置进度为100%
+            uploadProgress = 1.0
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
@@ -3771,9 +3099,15 @@ struct ContentView: View {
             let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
             print("✅ 完整Live Photo上传成功，服务器响应: \(responseString)")
             uploadStatus = "✅ 完整Live Photo上传成功！"
+            
+            // 2秒后隐藏进度条
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                self.uploadProgress = 0
+            }
         } catch {
             print("❌ Live Photo上传失败: \(error.localizedDescription)")
             uploadStatus = "❌ Live Photo上传失败: \(error.localizedDescription)"
+            uploadProgress = 0
         }
     }
     
@@ -3915,306 +3249,6 @@ struct ContentView: View {
         }
         
         session.finishTasksAndInvalidate()
-    }
-}
-
-// MARK: - 服务器选择视图
-struct ServerSelectionView: View {
-    @ObservedObject var serverDiscovery: ServerDiscoveryManager
-    @Binding var selectedServer: ServerInfo?
-    @Binding var serverHost: String
-    @Binding var serverPort: String
-    @Binding var isPresented: Bool
-    @State private var scanMode: ServerDiscoveryManager.ScanMode = .quick
-    @State private var showManualInput: Bool = false
-    @State private var manualIP: String = ""
-    @State private var manualPort: String = "49153"
-    @State private var testResult: String = ""
-    @State private var isTesting: Bool = false
-    
-    var body: some View {
-        NavigationView {
-            VStack {
-                // 扫描状态
-                if serverDiscovery.isScanning {
-                    VStack(spacing: 15) {
-                        ProgressView()
-                            .scaleEffect(1.5)
-                        Text(serverDiscovery.scanProgress)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding()
-                } else {
-                    VStack(spacing: 12) {
-                        // 扫描模式选择
-                        Picker("扫描模式", selection: $scanMode) {
-                            Text("快速扫描（附近）").tag(ServerDiscoveryManager.ScanMode.quick)
-                            Text("完整扫描（子网）").tag(ServerDiscoveryManager.ScanMode.full)
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-                        
-                        // 扫描按钮
-                        Button(action: {
-                            serverDiscovery.startScanning(mode: scanMode, currentServerHost: serverHost)
-                        }) {
-                            HStack {
-                                Image(systemName: "arrow.clockwise")
-                                Text(scanMode == .quick ? "扫描附近地址" : "扫描整个子网")
-                            }
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .padding()
-                            .frame(maxWidth: .infinity)
-                            .background(Color.blue)
-                            .cornerRadius(10)
-                        }
-                        .padding(.horizontal)
-                        
-                        // 提示信息
-                        Text(scanMode == .quick ? "扫描iPhone IP附近±50个地址（推荐）" : "根据子网掩码扫描整个子网内的所有设备")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical)
-                    
-                    if !serverDiscovery.scanProgress.isEmpty {
-                        Text(serverDiscovery.scanProgress)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal)
-                    }
-                    
-                    // 手动输入按钮
-                    Button(action: {
-                        showManualInput = true
-                    }) {
-                        HStack {
-                            Image(systemName: "keyboard")
-                            Text("手动输入服务器")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.blue)
-                        .padding(.vertical, 8)
-                    }
-                    
-                    // 测试连接按钮
-                    Button(action: {
-                        testConnection()
-                    }) {
-                        HStack {
-                            if isTesting {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "link")
-                            }
-                            Text(isTesting ? "测试中..." : "测试连接")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.orange)
-                        .padding(.vertical, 8)
-                    }
-                    .disabled(isTesting)
-                    
-                    if !testResult.isEmpty {
-                        Text(testResult)
-                            .font(.caption)
-                            .foregroundColor(testResult.contains("成功") ? .green : .red)
-                            .padding(.horizontal)
-                    }
-                }
-                
-                Divider()
-                
-                // 服务器列表
-                if serverDiscovery.discoveredServers.isEmpty {
-                    VStack(spacing: 20) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 60))
-                            .foregroundColor(.gray)
-                        Text("未发现服务器")
-                            .font(.headline)
-                            .foregroundColor(.secondary)
-                        Text("点击上方按钮开始扫描")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxHeight: .infinity)
-                } else {
-                    List(serverDiscovery.discoveredServers) { server in
-                        Button(action: {
-                            selectServer(server)
-                        }) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Image(systemName: "desktopcomputer")
-                                            .foregroundColor(.blue)
-                                        Text(server.computerName)
-                                            .font(.headline)
-                                    }
-                                    
-                                    Text("\(server.ipAddress):\(server.port)")
-                                        .font(.subheadline)
-                                        .foregroundColor(.secondary)
-                                    
-                                    HStack {
-                                        Text(server.osName)
-                                        Text("•")
-                                        Text(server.userName)
-                                    }
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                }
-                                
-                                Spacer()
-                                
-                                if selectedServer?.id == server.id && selectedServer?.port == server.port {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundColor(.green)
-                                        .font(.title2)
-                                }
-                            }
-                            .padding(.vertical, 5)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .navigationTitle("选择服务器")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if serverDiscovery.isScanning {
-                        Button("停止") {
-                            serverDiscovery.stopScanning()
-                        }
-                        .foregroundColor(.red)
-                    }
-                }
-                
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") {
-                        isPresented = false
-                    }
-                }
-            }
-            .alert("手动输入服务器", isPresented: $showManualInput) {
-                TextField("IP地址", text: $manualIP)
-                    .keyboardType(.decimalPad)
-                TextField("端口", text: $manualPort)
-                    .keyboardType(.numberPad)
-                Button("取消", role: .cancel) {
-                    manualIP = ""
-                    manualPort = "49153"
-                }
-                Button("连接") {
-                    connectToManualServer()
-                }
-            } message: {
-                Text("请输入服务器的IP地址和端口号")
-            }
-            .onAppear {
-                // 触发本地网络权限请求
-                serverDiscovery.triggerLocalNetworkPermission()
-            }
-        }
-    }
-    
-    private func selectServer(_ server: ServerInfo) {
-        selectedServer = server
-        serverHost = server.ipAddress
-        serverPort = server.port
-        
-        // 震动反馈
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
-        
-        print("✅ 已选择服务器: \(server.displayName)")
-    }
-    
-    private func testConnection() {
-        isTesting = true
-        testResult = ""
-        
-        Task {
-            // 使用当前配置的服务器地址进行测试
-            let testIP = serverHost
-            guard let testPort = Int(serverPort) else {
-                await MainActor.run {
-                    testResult = "❌ 端口配置无效"
-                    isTesting = false
-                }
-                return
-            }
-            
-            print("🔗 开始测试连接: \(testIP):\(testPort)")
-            print("   当前配置: serverHost=\(serverHost), serverPort=\(serverPort)")
-            
-            if let serverInfo = await serverDiscovery.checkServer(ip: testIP, port: testPort) {
-                await MainActor.run {
-                    testResult = "✅ 连接成功！服务器: \(serverInfo.computerName)"
-                    isTesting = false
-                    print("✅ 测试成功: \(serverInfo.computerName)")
-                }
-            } else {
-                await MainActor.run {
-                    testResult = "❌ 无法连接到 \(testIP):\(testPort)\n请检查服务器是否运行"
-                    isTesting = false
-                    print("❌ 测试失败: 无法连接到服务器")
-                }
-            }
-        }
-    }
-    
-    private func connectToManualServer() {
-        guard !manualIP.isEmpty, !manualPort.isEmpty else {
-            print("❌ IP或端口为空")
-            return
-        }
-        
-        print("🔧 尝试手动连接: IP=\(manualIP), Port=\(manualPort)")
-        
-        // 验证端口号
-        guard let portNumber = Int(manualPort), portNumber > 0, portNumber <= 65535 else {
-            print("❌ 无效的端口号: \(manualPort)")
-            return
-        }
-        
-        // 直接设置服务器配置
-        serverHost = manualIP
-        serverPort = manualPort
-        
-        print("✅ 服务器配置已更新: serverHost=\(serverHost), serverPort=\(serverPort)")
-        print("📡 上传URL将使用: http://\(serverHost):\(serverPort)/image/upload")
-        
-        // 创建一个临时的ServerInfo对象用于显示
-        var manualServerInfo = ServerInfo(
-            hostName: "手动配置",
-            userHome: "",
-            osVersion: "",
-            computerName: "手动配置的服务器",
-            success: true,
-            osArch: "",
-            ipAddress: manualIP,
-            osName: "",
-            userName: "",
-            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-        )
-        manualServerInfo.port = manualPort
-        selectedServer = manualServerInfo
-        
-        // 震动反馈
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
-        
-        print("✅ 已选择手动配置的服务器: \(manualIP):\(manualPort)")
-        
-        // 清空输入
-        manualIP = ""
-        manualPort = "49153"
     }
 }
 
