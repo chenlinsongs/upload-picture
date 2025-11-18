@@ -52,7 +52,7 @@ class ServerDiscoveryManager: ObservableObject {
     @Published var isScanning: Bool = false
     @Published var scanProgress: String = ""
     
-    private let portRange = 49153...49163  // 端口范围（10个端口）
+    private let portRange = 49153...49155  // 端口范围（3个端口：49153, 49154, 49155）
     private var scanTask: Task<Void, Never>?
     private let maxScanHosts = 5000  // 最大扫描主机数（防止内存溢出）
     private let maxConcurrentScans = 50  // 最大并发扫描数（加快扫描速度）
@@ -412,20 +412,26 @@ class ServerDiscoveryManager: ObservableObject {
     // 实际执行扫描
     private func startActualScanning(mode: ScanMode, currentServerHost: String) async {
         scanTask = Task {
+            // ========== 步骤1: 切换到主线程，更新UI状态 ==========
+            // await - 等待主线程有空闲时执行
+            // MainActor.run - 确保代码在主线程（UI线程）上执行
+            // 说明：SwiftUI的所有UI更新必须在主线程进行，这里更新三个状态变量
             await MainActor.run {
-                isScanning = true
-                discoveredServers = []
-                scanProgress = "正在获取本地网络信息..."
+                isScanning = true                        // ← 主线程执行：设置扫描状态为"进行中"
+                discoveredServers = []                   // ← 主线程执行：清空之前发现的服务器列表
+                scanProgress = "正在获取本地网络信息..."    // ← 主线程执行：更新进度提示文本
             }
+            // ← 等待主线程执行完毕后，才会继续执行下面的代码
             
             print("🔍 开始扫描 - 模式: \(mode == .quick ? "快速" : "完整")")
             
-            // 获取本地网络接口信息（包含IP和子网掩码）
-            let interfaces = getLocalNetworkInterfaces()
+            // ========== 步骤2: 在后台线程获取网络接口（耗时操作） ==========
+            let interfaces = getLocalNetworkInterfaces()  // ← 后台线程执行：获取本地网络接口信息
             guard !interfaces.isEmpty else {
+                // ========== 步骤3: 如果失败，再次切换到主线程更新UI ==========
                 await MainActor.run {
-                    isScanning = false
-                    scanProgress = "无法获取本地网络信息"
+                    isScanning = false                   // ← 主线程执行：停止扫描状态
+                    scanProgress = "无法获取本地网络信息"  // ← 主线程执行：显示错误信息
                 }
                 return
             }
@@ -466,8 +472,9 @@ class ServerDiscoveryManager: ObservableObject {
             print("   总扫描数: \(totalScans)")
             print("   最大并发: \(maxConcurrentScans)")
             
+            // ========== 切换到主线程，更新扫描进度UI ==========
             await MainActor.run {
-                scanProgress = "开始扫描\(scanModeText)，共 \(totalScans) 个地址...\(warningMessage)"
+                scanProgress = "开始扫描\(scanModeText)，共 \(totalScans) 个地址...\(warningMessage)"  // ← 主线程执行：显示扫描信息
             }
             
             // 优化扫描顺序：如果有已配置的服务器IP，优先扫描
@@ -491,14 +498,18 @@ class ServerDiscoveryManager: ObservableObject {
                     break
                 }
                 
+                // ========== 切换到主线程，更新当前扫描的端口号 ==========
                 await MainActor.run {
-                    self.scanProgress = "正在扫描端口 \(port)... (\(scannedCount)/\(totalScans))"
+                    self.scanProgress = "正在扫描端口 \(port)... (\(scannedCount)/\(totalScans))"  // ← 主线程执行：显示当前扫描端口
                 }
                 print("🔍 开始扫描端口: \(port)")
                 
                 await withTaskGroup(of: ServerInfo?.self) { group in
-                    for ip in sortedIPs {
-                        group.addTask {
+                    // ========== 阶段1：快速创建任务（几毫秒） ==========
+                    // 说明：这个循环是串行的，但只是快速创建任务，不等待任务完成
+                    // 创建出来的任务会在后台并行执行（受信号量控制并发数）
+                    for ip in sortedIPs {              // ┐
+                        group.addTask {                // │ 串行创建任务
                             // 等待信号量（控制并发数）
                             await semaphore.wait()
                             
@@ -508,37 +519,45 @@ class ServerDiscoveryManager: ObservableObject {
                                 return nil
                             }
                             
-                            let result = await self.checkServer(ip: ip, port: port)
+                            let result = await self.checkServer(ip: ip, port: port)  // ← 后台线程执行：检查服务器（网络请求）│ 但任务并行执行
                             
                             // 释放信号量
                             await semaphore.signal()
                             
+                            // ========== 切换到主线程，更新扫描计数和进度 ==========
                             await MainActor.run {
-                                scannedCount += 1
+                                scannedCount += 1  // ← 主线程执行：增加扫描计数（修改共享状态）
                                 if mode == .quick || scannedCount % 50 == 0 {
-                                    self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"
+                                    self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"  // ← 主线程执行：更新进度显示
                                 }
                             }
                             
-                            return result
-                        }
-                    }
+                            return result              // │
+                        }                              // │
+                    }                                  // ┘
+                    // ← 此时所有任务已创建完毕，任务们正在后台并行执行中...
                     
-                    for await serverInfo in group {
+                    // ========== 阶段2：等待并收集结果（几秒） ==========
+                    // 说明：这个循环按任务完成顺序逐个收集结果，不是按创建顺序
+                    // 谁先完成，谁的结果先被处理（串行处理，但与任务执行时间重叠）
+                    for await serverInfo in group {    // ┐
                         if let serverInfo = serverInfo {
-                            await MainActor.run {
+                            // ========== 切换到主线程，添加发现的服务器到列表 ==========
+                            await MainActor.run {      // │ 串行收集结果
                                 if !discoveredServers.contains(where: { $0.id == serverInfo.id && $0.port == serverInfo.port }) {
-                                    discoveredServers.append(serverInfo)
-                                    print("✅ 发现服务器: \(serverInfo.displayName) (端口: \(port))")
+                                    discoveredServers.append(serverInfo)  // ← 主线程执行：修改服务器列表（触发UI更新）
+                                    print("✅ 发现服务器: \(serverInfo.displayName) (端口: \(port))")  // │ 谁先完成谁先处理
                                 }
                             }
                         }
-                    }
+                    }                                  // ┘
+                    // ← 此时所有任务已完成，所有结果已收集
                 }
                 
                 // 如果在当前端口找到了服务器，记录日志
+                // ========== 切换到主线程，获取当前端口的服务器列表（只读操作） ==========
                 let serversOnThisPort = await MainActor.run { 
-                    discoveredServers.filter { $0.port == String(port) }
+                    discoveredServers.filter { $0.port == String(port) }  // ← 主线程执行：读取服务器列表
                 }
                 if !serversOnThisPort.isEmpty {
                     print("✅ 端口 \(port) 找到 \(serversOnThisPort.count) 个服务器")
@@ -547,13 +566,14 @@ class ServerDiscoveryManager: ObservableObject {
                 }
             }
             
+            // ========== 步骤N（最后）: 扫描完成，切换到主线程更新最终状态 ==========
             await MainActor.run {
-                isScanning = false
+                isScanning = false  // ← 主线程执行：停止扫描状态
                 if discoveredServers.isEmpty {
-                    scanProgress = "未发现可用服务器"
+                    scanProgress = "未发现可用服务器"  // ← 主线程执行：显示未发现服务器
                     print("❌ 扫描完成：未发现服务器")
                 } else {
-                    scanProgress = "发现 \(discoveredServers.count) 个服务器"
+                    scanProgress = "发现 \(discoveredServers.count) 个服务器"  // ← 主线程执行：显示发现的服务器数量
                     print("✅ 扫描完成：发现 \(discoveredServers.count) 个服务器")
                 }
             }

@@ -14,8 +14,8 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1661"
-            endingLineNumber = "1661"
+            startingLineNumber = "1662"
+            endingLineNumber = "1662"
             landmarkName = "loadSelectedPhoto()"
             landmarkType = "7">
          </BreakpointContent>
@@ -30,8 +30,8 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1681"
-            endingLineNumber = "1681"
+            startingLineNumber = "1682"
+            endingLineNumber = "1682"
             landmarkName = "loadSelectedPhoto()"
             landmarkType = "7">
          </BreakpointContent>
@@ -46,9 +46,9 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1704"
-            endingLineNumber = "1704"
-            landmarkName = "extractVideoInfo(from:)"
+            startingLineNumber = "1705"
+            endingLineNumber = "1705"
+            landmarkName = "loadSelectedPhoto()"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
