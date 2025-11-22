@@ -14,10 +14,10 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1662"
-            endingLineNumber = "1662"
-            landmarkName = "loadSelectedPhoto()"
-            landmarkType = "7">
+            startingLineNumber = "1669"
+            endingLineNumber = "1669"
+            landmarkName = "batchUploadView"
+            landmarkType = "24">
          </BreakpointContent>
       </BreakpointProxy>
       <BreakpointProxy
@@ -30,10 +30,10 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1682"
-            endingLineNumber = "1682"
-            landmarkName = "loadSelectedPhoto()"
-            landmarkType = "7">
+            startingLineNumber = "1689"
+            endingLineNumber = "1689"
+            landmarkName = "batchUploadView"
+            landmarkType = "24">
          </BreakpointContent>
       </BreakpointProxy>
       <BreakpointProxy
@@ -46,10 +46,10 @@
             filePath = "upload picture/ContentView.swift"
             startingColumnNumber = "9223372036854775807"
             endingColumnNumber = "9223372036854775807"
-            startingLineNumber = "1705"
-            endingLineNumber = "1705"
-            landmarkName = "loadSelectedPhoto()"
-            landmarkType = "7">
+            startingLineNumber = "1712"
+            endingLineNumber = "1712"
+            landmarkName = "batchUploadView"
+            landmarkType = "24">
          </BreakpointContent>
       </BreakpointProxy>
       <BreakpointProxy

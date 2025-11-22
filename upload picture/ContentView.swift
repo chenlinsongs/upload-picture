@@ -724,6 +724,436 @@ class UploadDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+// MARK: - 流式上传 MultipartForm 输入流
+class MultipartFormInputStream: InputStream {
+    private enum StreamState {
+        case notOpen
+        case header
+        case fileData
+        case footer
+        case closed
+    }
+    
+    private var state: StreamState = .notOpen
+    private let fileURL: URL
+    private let boundary: String
+    private let filename: String
+    private let contentType: String
+    
+    private var headerData: Data?
+    private var footerData: Data?
+    private var fileInputStream: InputStream?
+    
+    private var headerPosition = 0
+    private var footerPosition = 0
+    
+    private var _streamStatus: Stream.Status = .notOpen
+    private var _streamError: Error?
+    
+    // 计算总长度
+    private(set) var totalLength: Int64 = 0
+    
+    init(fileURL: URL, boundary: String, filename: String, contentType: String) {
+        self.fileURL = fileURL
+        self.boundary = boundary
+        self.filename = filename
+        self.contentType = contentType
+        
+        super.init(data: Data())
+        
+        // 准备头部数据
+        var header = ""
+        header += "--\(boundary)\r\n"
+        header += "Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n"
+        header += "Content-Type: \(contentType)\r\n\r\n"
+        self.headerData = header.data(using: .utf8)
+        
+        // 准备尾部数据
+        let footer = "\r\n--\(boundary)--\r\n"
+        self.footerData = footer.data(using: .utf8)
+        
+        // 计算总长度
+        if let headerData = self.headerData,
+           let footerData = self.footerData,
+           let fileSize = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64 {
+            self.totalLength = Int64(headerData.count) + fileSize + Int64(footerData.count)
+        }
+    }
+    
+    override func open() {
+        guard state == .notOpen else { return }
+        state = .header
+        _streamStatus = .open
+    }
+    
+    override func close() {
+        fileInputStream?.close()
+        fileInputStream = nil
+        state = .closed
+        _streamStatus = .closed
+    }
+    
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int {
+        guard _streamStatus == .open else { return -1 }
+        
+        var totalBytesRead = 0
+        var remainingLength = maxLength
+        
+        // 读取头部数据
+        if state == .header, let headerData = headerData {
+            let bytesToRead = min(remainingLength, headerData.count - headerPosition)
+            if bytesToRead > 0 {
+                headerData.copyBytes(to: buffer, from: headerPosition..<(headerPosition + bytesToRead))
+                headerPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if headerPosition >= headerData.count {
+                    // 头部读取完成，开始读取文件
+                    state = .fileData
+                    headerPosition = 0
+                    
+                    // 打开文件输入流
+                    fileInputStream = InputStream(url: fileURL)
+                    fileInputStream?.open()
+                }
+            }
+        }
+        
+        // 读取文件数据（分块读取，避免一次性加载整个文件）
+        if state == .fileData, let fileInputStream = fileInputStream, remainingLength > 0 {
+            let bytesRead = fileInputStream.read(buffer.advanced(by: totalBytesRead), maxLength: remainingLength)
+            
+            if bytesRead > 0 {
+                totalBytesRead += bytesRead
+                remainingLength -= bytesRead
+            } else if bytesRead == 0 {
+                // 文件读取完成
+                fileInputStream.close()
+                self.fileInputStream = nil
+                state = .footer
+            } else {
+                // 读取错误
+                _streamError = fileInputStream.streamError
+                return -1
+            }
+        }
+        
+        // 读取尾部数据
+        if state == .footer, let footerData = footerData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, footerData.count - footerPosition)
+            if bytesToRead > 0 {
+                footerData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: footerPosition..<(footerPosition + bytesToRead))
+                footerPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                
+                if footerPosition >= footerData.count {
+                    // 所有数据读取完成
+                    state = .closed
+                    _streamStatus = .atEnd
+                }
+            }
+        }
+        
+        return totalBytesRead
+    }
+    
+    override func getBuffer(_ buffer: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, length len: UnsafeMutablePointer<Int>) -> Bool {
+        return false
+    }
+    
+    override var hasBytesAvailable: Bool {
+        return _streamStatus == .open && state != .closed
+    }
+    
+    override var streamStatus: Stream.Status {
+        return _streamStatus
+    }
+    
+    override var streamError: Error? {
+        return _streamError
+    }
+    
+    // MARK: - Stream 抽象方法实现（必需）
+    private weak var _delegate: StreamDelegate?
+    
+    override var delegate: StreamDelegate? {
+        get {
+            return _delegate
+        }
+        set {
+            _delegate = newValue
+        }
+    }
+    
+    override func schedule(in aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 流式上传通常由 URLSession 管理，不需要手动调度到 RunLoop
+    }
+    
+    override func remove(from aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 流式上传通常由 URLSession 管理，不需要手动从 RunLoop 移除
+    }
+    
+    override func property(forKey key: Stream.PropertyKey) -> Any? {
+        return nil
+    }
+    
+    override func setProperty(_ property: Any?, forKey key: Stream.PropertyKey) -> Bool {
+        return false
+    }
+}
+
+// MARK: - Live Photo 流式上传输入流（支持图片Data + 视频文件URL）
+class LivePhotoMultipartInputStream: InputStream {
+    private enum StreamState {
+        case notOpen
+        case imageHeader
+        case imageData
+        case videoHeader
+        case videoData
+        case typeField
+        case footer
+        case closed
+    }
+    
+    private var state: StreamState = .notOpen
+    private let imageData: Data
+    private let videoURL: URL
+    private let boundary: String
+    private let imageFileName: String
+    private let videoFileName: String
+    
+    private var imageHeaderData: Data?
+    private var videoHeaderData: Data?
+    private var typeFieldData: Data?
+    private var footerData: Data?
+    private var videoInputStream: InputStream?
+    
+    private var imageHeaderPosition = 0
+    private var imageDataPosition = 0
+    private var videoHeaderPosition = 0
+    private var typeFieldPosition = 0
+    private var footerPosition = 0
+    
+    private var _streamStatus: Stream.Status = .notOpen
+    private var _streamError: Error?
+    
+    // 计算总长度
+    private(set) var totalLength: Int64 = 0
+    
+    init(imageData: Data, videoURL: URL, boundary: String, imageFileName: String, videoFileName: String) {
+        self.imageData = imageData
+        self.videoURL = videoURL
+        self.boundary = boundary
+        self.imageFileName = imageFileName
+        self.videoFileName = videoFileName
+        
+        super.init(data: Data())
+        
+        // 准备图片部分头部
+        var imageHeader = ""
+        imageHeader += "--\(boundary)\r\n"
+        imageHeader += "Content-Disposition: form-data; name=\"image\"; filename=\"\(imageFileName)\"\r\n"
+        imageHeader += "Content-Type: image/heic\r\n\r\n"
+        self.imageHeaderData = imageHeader.data(using: .utf8)
+        
+        // 准备视频部分头部
+        var videoHeader = "\r\n"
+        videoHeader += "--\(boundary)\r\n"
+        videoHeader += "Content-Disposition: form-data; name=\"video\"; filename=\"\(videoFileName)\"\r\n"
+        videoHeader += "Content-Type: video/quicktime\r\n\r\n"
+        self.videoHeaderData = videoHeader.data(using: .utf8)
+        
+        // 准备类型字段
+        var typeField = "\r\n"
+        typeField += "--\(boundary)\r\n"
+        typeField += "Content-Disposition: form-data; name=\"type\"\r\n\r\n"
+        typeField += "livephoto\r\n"
+        self.typeFieldData = typeField.data(using: .utf8)
+        
+        // 准备尾部数据
+        let footer = "--\(boundary)--\r\n"
+        self.footerData = footer.data(using: .utf8)
+        
+        // 计算总长度
+        if let imageHeaderData = self.imageHeaderData,
+           let videoHeaderData = self.videoHeaderData,
+           let typeFieldData = self.typeFieldData,
+           let footerData = self.footerData,
+           let videoSize = try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64 {
+            self.totalLength = Int64(imageHeaderData.count) + 
+                              Int64(imageData.count) + 
+                              Int64(videoHeaderData.count) + 
+                              videoSize + 
+                              Int64(typeFieldData.count) + 
+                              Int64(footerData.count)
+        }
+    }
+    
+    override func open() {
+        guard state == .notOpen else { return }
+        state = .imageHeader
+        _streamStatus = .open
+    }
+    
+    override func close() {
+        videoInputStream?.close()
+        videoInputStream = nil
+        state = .closed
+        _streamStatus = .closed
+    }
+    
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int {
+        guard _streamStatus == .open else { return -1 }
+        
+        var totalBytesRead = 0
+        var remainingLength = maxLength
+        
+        // 读取图片头部
+        if state == .imageHeader, let imageHeaderData = imageHeaderData {
+            let bytesToRead = min(remainingLength, imageHeaderData.count - imageHeaderPosition)
+            if bytesToRead > 0 {
+                imageHeaderData.copyBytes(to: buffer, from: imageHeaderPosition..<(imageHeaderPosition + bytesToRead))
+                imageHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if imageHeaderPosition >= imageHeaderData.count {
+                    state = .imageData
+                }
+            }
+        }
+        
+        // 读取图片数据
+        if state == .imageData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, imageData.count - imageDataPosition)
+            if bytesToRead > 0 {
+                imageData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: imageDataPosition..<(imageDataPosition + bytesToRead))
+                imageDataPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if imageDataPosition >= imageData.count {
+                    state = .videoHeader
+                }
+            }
+        }
+        
+        // 读取视频头部
+        if state == .videoHeader, let videoHeaderData = videoHeaderData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, videoHeaderData.count - videoHeaderPosition)
+            if bytesToRead > 0 {
+                videoHeaderData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: videoHeaderPosition..<(videoHeaderPosition + bytesToRead))
+                videoHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if videoHeaderPosition >= videoHeaderData.count {
+                    state = .videoData
+                    // 打开视频文件输入流
+                    videoInputStream = InputStream(url: videoURL)
+                    videoInputStream?.open()
+                }
+            }
+        }
+        
+        // 读取视频数据（流式读取）
+        if state == .videoData, let videoInputStream = videoInputStream, remainingLength > 0 {
+            let bytesRead = videoInputStream.read(buffer.advanced(by: totalBytesRead), maxLength: remainingLength)
+            
+            if bytesRead > 0 {
+                totalBytesRead += bytesRead
+                remainingLength -= bytesRead
+            } else if bytesRead == 0 {
+                // 视频读取完成
+                videoInputStream.close()
+                self.videoInputStream = nil
+                state = .typeField
+            } else {
+                // 读取错误
+                _streamError = videoInputStream.streamError
+                return -1
+            }
+        }
+        
+        // 读取类型字段
+        if state == .typeField, let typeFieldData = typeFieldData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, typeFieldData.count - typeFieldPosition)
+            if bytesToRead > 0 {
+                typeFieldData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: typeFieldPosition..<(typeFieldPosition + bytesToRead))
+                typeFieldPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if typeFieldPosition >= typeFieldData.count {
+                    state = .footer
+                }
+            }
+        }
+        
+        // 读取尾部
+        if state == .footer, let footerData = footerData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, footerData.count - footerPosition)
+            if bytesToRead > 0 {
+                footerData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: footerPosition..<(footerPosition + bytesToRead))
+                footerPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                
+                if footerPosition >= footerData.count {
+                    state = .closed
+                    _streamStatus = .atEnd
+                }
+            }
+        }
+        
+        return totalBytesRead
+    }
+    
+    override func getBuffer(_ buffer: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, length len: UnsafeMutablePointer<Int>) -> Bool {
+        return false
+    }
+    
+    override var hasBytesAvailable: Bool {
+        return _streamStatus == .open && state != .closed
+    }
+    
+    override var streamStatus: Stream.Status {
+        return _streamStatus
+    }
+    
+    override var streamError: Error? {
+        return _streamError
+    }
+    
+    // MARK: - Stream 抽象方法实现（必需）
+    private weak var _delegate: StreamDelegate?
+    
+    override var delegate: StreamDelegate? {
+        get {
+            return _delegate
+        }
+        set {
+            _delegate = newValue
+        }
+    }
+    
+    override func schedule(in aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 流式上传通常由 URLSession 管理，不需要手动调度到 RunLoop
+    }
+    
+    override func remove(from aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 流式上传通常由 URLSession 管理，不需要手动从 RunLoop 移除
+    }
+    
+    override func property(forKey key: Stream.PropertyKey) -> Any? {
+        return nil
+    }
+    
+    override func setProperty(_ property: Any?, forKey key: Stream.PropertyKey) -> Bool {
+        return false
+    }
+}
+
 // MARK: - 正在加载的文件信息（用于内存监控）
 struct LoadingFileInfo {
     let fileName: String
@@ -896,6 +1326,13 @@ struct ContentView: View {
         }
         return URL(string: "http://\(serverHost):\(serverPort)/image/upload-video")!
     }
+//    private var videoUploadURL: URL {
+//        guard !serverHost.isEmpty else {
+//            return URL(string: "http://localhost:49153/image/upload-video-streaming")!
+//        }
+//        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-video-streaming")!
+//    }
+    //upload-video-streaming
     private var checkFileExistsURL: URL {
         guard !serverHost.isEmpty else {
             return URL(string: "http://localhost:49153/image/check-exists")!
@@ -2691,7 +3128,7 @@ struct ContentView: View {
         
         // 🔥 视频文件大小限制检查（防止内存溢出）
         if item.type == .video {
-            let maxVideoSize: Int64 = 1 * 1024 * 1024 * 1024/2  // 0.5GB
+            let maxVideoSize: Int64 = 5 * 1024 * 1024 * 1024  //
             
             // 检查文件大小
             if fileSize > maxVideoSize {
@@ -3509,10 +3946,11 @@ struct ContentView: View {
         print("✅ 上传图片成功: \(actualFileName)")
     }
     
-    // 上传单个视频（返回结果）
+    // 上传单个视频（流式上传版本 - 避免内存溢出）
     private func uploadSingleVideo(url: URL, fileName: String? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
-        guard let videoData = try? Data(contentsOf: url) else {
-            throw URLError(.cannotLoadFromNetwork)
+        // 检查文件是否存在
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw URLError(.fileDoesNotExist)
         }
         
         // 使用传入的文件名，如果没有则使用 URL 的文件名
@@ -3532,21 +3970,34 @@ struct ContentView: View {
         }
         
         let boundary = UUID().uuidString
+        
+        // 创建流式输入流（只在需要时读取文件数据，不会一次性加载整个文件）
+        let inputStream = MultipartFormInputStream(
+            fileURL: url,
+            boundary: boundary,
+            filename: filename,
+            contentType: contentType
+        )
+        
         var request = URLRequest(url: videoUploadURL)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(contentType)\r\n\r\n".data(using: .utf8)!)
-        body.append(videoData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        // 设置请求体长度
+        request.setValue("\(inputStream.totalLength)", forHTTPHeaderField: "Content-Length")
+        
+        // 使用流式上传
+        request.httpBodyStream = inputStream
+        
+        // 创建 URLSession 配置
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 300  // 5分钟超时
+        configuration.timeoutIntervalForResource = 3600  // 1小时资源超时
         
         // 如果提供了进度回调，使用自定义 session
         if let progressHandler = progressHandler {
             let delegate = UploadDelegate()
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
             
             delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
                 let uploadedSize = self.formatBytes(bytesSent)
@@ -3567,32 +4018,40 @@ struct ContentView: View {
                 progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
             }
             
-            let (responseData, response) = try await session.upload(for: request, from: body)
+            // 使用流式请求上传
+            let (responseData, response) = try await session.data(for: request)
             session.finishTasksAndInvalidate()
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+            
+            print("✅ 上传视频成功（流式上传）: \(filename)")
         } else {
-            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            let session = URLSession(configuration: configuration)
+            let (responseData, response) = try await session.data(for: request)
+            session.finishTasksAndInvalidate()
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+            
+            print("✅ 上传视频成功（流式上传）: \(filename)")
         }
-        
-        print("✅ 上传视频成功: \(filename)")
     }
     
-    // 上传单个 Live Photo（图片 + 视频）
+    // 上传单个 Live Photo（图片 + 视频）- 流式上传版本
     private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
-        guard let videoData = try? Data(contentsOf: videoURL) else {
-            throw URLError(.cannotLoadFromNetwork)
+        // 检查视频文件是否存在
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
+            throw URLError(.fileDoesNotExist)
         }
         
-        print("📤 上传 Live Photo: 图片=\(imageData.count)字节, 视频=\(videoData.count)字节, 文件名: \(fileName)")
+        // 获取视频文件大小（用于日志）
+        let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+        print("📤 上传 Live Photo（流式）: 图片=\(imageData.count)字节, 视频=\(videoSize)字节, 文件名: \(fileName)")
         
         // 生成图片和视频的文件名
         let baseFileName = (fileName as NSString).deletingPathExtension
@@ -3600,38 +4059,33 @@ struct ContentView: View {
         let videoFileName = "\(baseFileName).mov"
         
         let boundary = UUID().uuidString
+        
+        // 创建流式输入流（图片用Data，视频用流式读取）
+        let inputStream = LivePhotoMultipartInputStream(
+            imageData: imageData,
+            videoURL: videoURL,
+            boundary: boundary,
+            imageFileName: imageFileName,
+            videoFileName: videoFileName
+        )
+        
         var request = URLRequest(url: livePhotoUploadURL)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("\(inputStream.totalLength)", forHTTPHeaderField: "Content-Length")
         
-        var body = Data()
+        // 使用流式上传
+        request.httpBodyStream = inputStream
         
-        // 添加图片部分
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"image\"; filename=\"\(imageFileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: image/heic\r\n\r\n".data(using: .utf8)!)
-        body.append(imageData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加视频部分
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"video\"; filename=\"\(videoFileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
-        body.append(videoData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加 Live Photo 标记
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"type\"\r\n\r\n".data(using: .utf8)!)
-        body.append("livephoto\r\n".data(using: .utf8)!)
-        
-        // 添加结束边界
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        // 创建 URLSession 配置
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 3600
         
         // 如果提供了进度回调，使用自定义 session
         if let progressHandler = progressHandler {
             let delegate = UploadDelegate()
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
             
             delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
                 let uploadedSize = self.formatBytes(bytesSent)
@@ -3652,23 +4106,27 @@ struct ContentView: View {
                 progressHandler(progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime)
             }
             
-            let (responseData, response) = try await session.upload(for: request, from: body)
+            let (responseData, response) = try await session.data(for: request)
             session.finishTasksAndInvalidate()
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+            
+            print("✅ Live Photo 上传成功（流式）: \(fileName)")
         } else {
-            let (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            let session = URLSession(configuration: configuration)
+            let (responseData, response) = try await session.data(for: request)
+            session.finishTasksAndInvalidate()
             
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+            
+            print("✅ Live Photo 上传成功（流式）: \(fileName)")
         }
-        
-        print("✅ Live Photo 上传成功: \(fileName)")
     }
     
     // 异步上传图片函数
