@@ -4179,48 +4179,21 @@ struct ContentView: View {
             return
         }
         
-        // 读取视频文件数据
-        guard let videoData = try? Data(contentsOf: videoURL) else {
+        // 检查文件是否存在
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
             uploadStatus = "❌ 无法读取视频文件"
             return
         }
         
-        print("📤 准备上传视频，大小: \(videoData.count) 字节")
-        
-        let boundary = UUID().uuidString
-        var request = URLRequest(url: videoUploadURL)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        
-        var body = Data()
-        
-        // 添加 multipart/form-data 的头部
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"livephoto.mov\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
-        
-        // 添加视频数据
-        body.append(videoData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加结束边界
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
-        
-        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
-        // 数据通过 from: 参数传递
+        // 获取视频文件大小
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+        print("📤 准备上传视频（流式），大小: \(fileSize) 字节")
         
         do {
-            let (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            // 使用流式上传（避免内存溢出）
+            try await uploadSingleVideo(url: videoURL, fileName: "livephoto.mov")
             
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode) else {
-                let error = String(data: data, encoding: .utf8) ?? "未知错误"
-                throw URLError(.badServerResponse, userInfo: ["message": error])
-            }
-            
-            // 解析服务器响应
-            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
-            print("✅ 视频上传成功，服务器响应: \(responseString)")
+            print("✅ 视频上传成功（流式上传）")
             uploadStatus = "✅ 动图上传成功！"
         } catch {
             print("❌ 视频上传失败: \(error.localizedDescription)")
@@ -4236,85 +4209,38 @@ struct ContentView: View {
             return
         }
         
-        // 读取视频文件数据
-        guard let videoData = try? Data(contentsOf: videoURL) else {
+        // 检查视频文件是否存在
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
             uploadStatus = "❌ 无法读取视频文件"
             return
         }
         
-        print("📤 准备上传完整Live Photo")
+        // 获取视频文件大小
+        let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+        
+        print("📤 准备上传完整Live Photo（流式）")
         print("   图片大小: \(imageData.count) 字节")
-        print("   视频大小: \(videoData.count) 字节")
+        print("   视频大小: \(videoSize) 字节")
         
-        let boundary = UUID().uuidString
-        var request = URLRequest(url: livePhotoUploadURL)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        
-        var body = Data()
-        
-        // 添加图片部分
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"image\"; filename=\"livephoto.heic\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: image/heic\r\n\r\n".data(using: .utf8)!)
-        body.append(imageData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加视频部分
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"video\"; filename=\"livephoto.mov\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: video/quicktime\r\n\r\n".data(using: .utf8)!)
-        body.append(videoData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加 Live Photo 标记
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"type\"\r\n\r\n".data(using: .utf8)!)
-        body.append("livephoto\r\n".data(using: .utf8)!)
-        
-        // 添加结束边界
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
-        
-        // 注意：使用 upload(for:from:) 时不要设置 request.httpBody
-        // 数据通过 from: 参数传递
+        // 重置进度
+        uploadProgress = 0
         
         do {
-            // 重置进度
-            uploadProgress = 0
-            
-            // 使用自定义 session 来显示进度
-            let delegate = UploadDelegate()
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-            
-            delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
-                DispatchQueue.main.async {
+            // 使用流式上传（避免内存溢出）
+            try await uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: "livephoto") { progress, speed, uploaded, total, estimatedTime, elapsed in
+                Task { @MainActor in
                     self.uploadProgress = progress
                     
-                    let uploadedSize = self.formatBytes(bytesSent)
-                    let totalSize = self.formatBytes(totalBytes)
-                    
-                    if elapsed > 0 {
-                        let speedValue = Double(bytesSent) / elapsed
-                        let speed = "\(self.formatBytes(Int64(speedValue)))/s"
-                        self.uploadStatus = "上传中: \(uploadedSize)/\(totalSize) (\(Int(progress * 100))%) - \(speed)"
+                    if !speed.isEmpty {
+                        self.uploadStatus = "上传中: \(uploaded)/\(total) (\(Int(progress * 100))%) - \(speed)"
                     } else {
-                        self.uploadStatus = "上传中: \(uploadedSize)/\(totalSize) (\(Int(progress * 100))%)"
+                        self.uploadStatus = "上传中: \(uploaded)/\(total) (\(Int(progress * 100))%)"
                     }
                 }
             }
             
-            let (data, response) = try await session.upload(for: request, from: body)
-            session.finishTasksAndInvalidate()
-            
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode) else {
-                let error = String(data: data, encoding: .utf8) ?? "未知错误"
-                throw URLError(.badServerResponse, userInfo: ["message": error])
-            }
-            
-            // 解析服务器响应
-            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
-            print("✅ 完整Live Photo上传成功，服务器响应: \(responseString)")
+            // 上传完成
+            print("✅ 完整Live Photo上传成功（流式上传）")
             uploadStatus = "✅ 完整Live Photo上传成功！"
             uploadProgress = 1.0
         } catch {
@@ -4354,101 +4280,58 @@ struct ContentView: View {
             return
         }
         
-        // 读取视频文件数据
-        guard let videoData = try? Data(contentsOf: videoURL) else {
+        // 检查文件是否存在
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
             uploadStatus = "❌ 无法读取视频文件"
             return
         }
         
-        print("📤 准备上传视频")
-        print("   视频大小: \(videoData.count) 字节")
+        // 获取视频文件大小（用于日志显示）
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+        
+        print("📤 准备上传视频（流式上传）")
+        print("   视频大小: \(fileSize) 字节 (\(formatBytes(fileSize)))")
         print("   视频时长: \(String(format: "%.1f", videoDuration))秒")
         
         // 获取视频文件扩展名
         let fileExtension = videoURL.pathExtension.lowercased()
-        let contentType: String
         let filename: String
         
         switch fileExtension {
         case "mov":
-            contentType = "video/quicktime"
             filename = "video.mov"
         case "mp4":
-            contentType = "video/mp4"
             filename = "video.mp4"
         case "m4v":
-            contentType = "video/x-m4v"
             filename = "video.m4v"
         default:
-            contentType = "video/quicktime"
             filename = "video.\(fileExtension)"
         }
-        
-        let boundary = UUID().uuidString
-        var request = URLRequest(url: videoUploadURL)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        
-        var body = Data()
-        
-        // 添加 multipart/form-data 的头部
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(contentType)\r\n\r\n".data(using: .utf8)!)
-        
-        // 添加视频数据
-        body.append(videoData)
-        body.append("\r\n".data(using: .utf8)!)
-        
-        // 添加结束边界
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
-        
-        // 创建带进度跟踪的 URLSession
-        let delegate = UploadDelegate()
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         
         // 重置进度状态
         uploadProgress = 0
         uploadSpeed = ""
         uploadedSize = ""
-        totalSize = formatBytes(Int64(body.count))
+        totalSize = formatBytes(fileSize)
         estimatedTimeRemaining = ""
         elapsedTime = ""
         
-        // 设置进度回调
-        delegate.progressHandler = { progress, bytesSent, totalBytes, elapsed in
-            self.uploadProgress = progress
-            self.uploadedSize = self.formatBytes(bytesSent)
-            self.totalSize = self.formatBytes(totalBytes)
-            self.elapsedTime = self.formatTimeInterval(elapsed)
-            
-            // 计算上传速度
-            if elapsed > 0 {
-                let speed = Double(bytesSent) / elapsed
-                self.uploadSpeed = "\(self.formatBytes(Int64(speed)))/s"
-                
-                // 计算预计剩余时间
-                let remainingBytes = totalBytes - bytesSent
-                let remainingTime = Double(remainingBytes) / speed
-                self.estimatedTimeRemaining = self.formatTimeInterval(remainingTime)
-            }
-        }
-        
         do {
-            let (data, response) = try await session.upload(for: request, from: body)
-            
-            // 上传完成，清理进度
-            uploadProgress = 1.0
-            
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode) else {
-                let error = String(data: data, encoding: .utf8) ?? "未知错误"
-                throw URLError(.badServerResponse, userInfo: ["message": error])
+            // 使用流式上传（避免内存溢出）
+            try await uploadSingleVideo(url: videoURL, fileName: filename) { progress, speed, uploaded, total, estimatedTime, elapsed in
+                Task { @MainActor in
+                    self.uploadProgress = progress
+                    self.uploadSpeed = speed
+                    self.uploadedSize = uploaded
+                    self.totalSize = total
+                    self.estimatedTimeRemaining = estimatedTime
+                    self.elapsedTime = elapsed
+                }
             }
             
-            // 解析服务器响应
-            let responseString = String(data: data, encoding: .utf8) ?? "无法解析响应"
-            print("✅ 视频上传成功，服务器响应: \(responseString)")
+            // 上传完成
+            uploadProgress = 1.0
+            print("✅ 视频上传成功（流式上传）")
             uploadStatus = "✅ 视频上传成功！"
             
             // 2秒后隐藏进度条
@@ -4460,8 +4343,6 @@ struct ContentView: View {
             uploadStatus = "❌ 视频上传失败: \(error.localizedDescription)"
             uploadProgress = 0
         }
-        
-        session.finishTasksAndInvalidate()
     }
 }
 
@@ -5305,3 +5186,4 @@ struct MediaGridCell: View {
         return String(format: "%d:%02d", minutes, seconds)
     }
 }
+
