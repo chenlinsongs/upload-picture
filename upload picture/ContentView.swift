@@ -5,6 +5,7 @@ import AVFoundation // 导入 AVFoundation 用于处理视频
 import AVKit // 导入 AVKit 用于视频播放
 import SystemConfiguration // 用于获取网络信息
 import Combine // 导入 Combine 框架以支持 ObservableObject
+import ImageIO // 用于读取和保留EXIF数据
 
 // MARK: - 服务器信息模型
 struct ServerInfo: Codable, Identifiable, Equatable {
@@ -332,7 +333,7 @@ class ServerDiscoveryManager: ObservableObject {
         guard let url = URL(string: urlString) else { return nil }
         
         var request = URLRequest(url: url)
-        request.timeoutInterval = 0.5  // 500毫秒超时（快速扫描）
+        request.timeoutInterval = 1  // 1000毫秒超时（快速扫描）
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         
@@ -705,6 +706,762 @@ actor AsyncSemaphore {
     }
 }
 
+// MARK: - 视频元数据处理工具
+class VideoMetadataHelper {
+    // 完整的视频元数据结构
+    struct CompleteMetadata: Codable {
+        // 基本信息
+        let duration: Double
+        let fileSize: Int64
+        let creationDate: String?
+        
+        // 视频轨道信息
+        let videoWidth: Int?
+        let videoHeight: Int?
+        let videoCodec: String?
+        let videoBitrate: Int?
+        let frameRate: Double?
+        
+        // 音频轨道信息
+        let audioCodec: String?
+        let audioBitrate: Int?
+        let audioChannels: Int?
+        let audioSampleRate: Double?
+        
+        // GPS位置
+        let gpsLatitude: Double?
+        let gpsLongitude: Double?
+        let gpsAltitude: Double?
+        
+        // 设备信息
+        let make: String?  // 制造商
+        let model: String?  // 设备型号
+        let software: String?  // 软件版本
+        
+        // QuickTime元数据
+        let metadata: [String: String]?
+        
+        // 可用的元数据格式列表
+        let availableMetadataFormats: [String]?
+    }
+    
+    // 提取完整的视频元数据（可序列化为JSON）
+    static func extractCompleteMetadata(from videoURL: URL, asset: PHAsset? = nil) -> CompleteMetadata {
+        let avAsset = AVAsset(url: videoURL)
+        
+        // 基本信息
+        let duration = avAsset.duration.seconds
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+        
+        // 创建日期（优先使用PHAsset的creationDate）
+        var creationDateString: String?
+        if let assetCreationDate = asset?.creationDate {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            creationDateString = formatter.string(from: assetCreationDate)
+        } else if let date = extractCreationDate(from: videoURL) {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            creationDateString = formatter.string(from: date)
+        }
+        
+        // 视频轨道信息
+        var videoWidth: Int?
+        var videoHeight: Int?
+        var videoCodec: String?
+        var videoBitrate: Int?
+        var frameRate: Double?
+        
+        if let videoTrack = avAsset.tracks(withMediaType: .video).first {
+            let size = videoTrack.naturalSize
+            videoWidth = Int(size.width)
+            videoHeight = Int(size.height)
+            
+            // 编码格式
+            if let formatDescriptions = videoTrack.formatDescriptions as? [CMFormatDescription] {
+                for description in formatDescriptions {
+                    let codecType = CMFormatDescriptionGetMediaSubType(description)
+                    videoCodec = fourCharCodeToString(codecType)
+                }
+            }
+            
+            // 比特率
+            videoBitrate = Int(videoTrack.estimatedDataRate)
+            
+            // 帧率
+            frameRate = Double(videoTrack.nominalFrameRate)
+        }
+        
+        // 音频轨道信息
+        var audioCodec: String?
+        var audioBitrate: Int?
+        var audioChannels: Int?
+        var audioSampleRate: Double?
+        
+        if let audioTrack = avAsset.tracks(withMediaType: .audio).first {
+            // 编码格式
+            if let formatDescriptions = audioTrack.formatDescriptions as? [CMFormatDescription] {
+                for description in formatDescriptions {
+                    let codecType = CMFormatDescriptionGetMediaSubType(description)
+                    audioCodec = fourCharCodeToString(codecType)
+                    
+                    // 音频参数
+                    if let basicDescription = CMAudioFormatDescriptionGetStreamBasicDescription(description) {
+                        audioChannels = Int(basicDescription.pointee.mChannelsPerFrame)
+                        audioSampleRate = basicDescription.pointee.mSampleRate
+                    }
+                }
+            }
+            
+            // 比特率
+            audioBitrate = Int(audioTrack.estimatedDataRate)
+        }
+        
+        // GPS位置
+        var gpsLatitude: Double?
+        var gpsLongitude: Double?
+        var gpsAltitude: Double?
+        
+        if let location = extractGPSLocation(from: videoURL) {
+            gpsLatitude = location.latitude
+            gpsLongitude = location.longitude
+        }
+        
+        // 从元数据提取GPS高度
+        for item in avAsset.commonMetadata {
+            if let key = item.key as? String, key.contains("altitude") || key.contains("Altitude") {
+                if let altitude = item.numberValue?.doubleValue {
+                    gpsAltitude = altitude
+                }
+            }
+        }
+        
+        // 设备信息
+        var make: String?
+        var model: String?
+        var software: String?
+        
+        for item in avAsset.commonMetadata {
+            if item.commonKey == .commonKeyMake {
+                make = item.stringValue
+            } else if item.commonKey == .commonKeyModel {
+                model = item.stringValue
+            } else if item.commonKey == .commonKeySoftware {
+                software = item.stringValue
+            }
+        }
+        
+        // QuickTime元数据（转换为可序列化的字典）
+        var metadataDict: [String: String] = [:]
+        for item in avAsset.commonMetadata {
+            if let key = item.commonKey?.rawValue ?? item.key as? String {
+                if let stringValue = item.stringValue {
+                    metadataDict[key] = stringValue
+                } else if let numberValue = item.numberValue {
+                    metadataDict[key] = numberValue.description
+                } else if let dateValue = item.dateValue {
+                    metadataDict[key] = dateValue.description
+                }
+            }
+        }
+        
+        // 所有格式的元数据
+        for format in avAsset.availableMetadataFormats {
+            let items = avAsset.metadata(forFormat: format)
+            for item in items {
+                if let key = item.key as? String {
+                    if let stringValue = item.stringValue {
+                        metadataDict["\(format).\(key)"] = stringValue
+                    } else if let numberValue = item.numberValue {
+                        metadataDict["\(format).\(key)"] = numberValue.description
+                    }
+                }
+            }
+        }
+        
+        // 可用的元数据格式列表
+        let availableFormats = avAsset.availableMetadataFormats.map { $0.rawValue }
+        
+        return CompleteMetadata(
+            duration: duration,
+            fileSize: fileSize,
+            creationDate: creationDateString,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            videoCodec: videoCodec,
+            videoBitrate: videoBitrate,
+            frameRate: frameRate,
+            audioCodec: audioCodec,
+            audioBitrate: audioBitrate,
+            audioChannels: audioChannels,
+            audioSampleRate: audioSampleRate,
+            gpsLatitude: gpsLatitude,
+            gpsLongitude: gpsLongitude,
+            gpsAltitude: gpsAltitude,
+            make: make,
+            model: model,
+            software: software,
+            metadata: metadataDict.isEmpty ? nil : metadataDict,
+            availableMetadataFormats: availableFormats.isEmpty ? nil : availableFormats
+        )
+    }
+    
+    // 从视频URL提取元数据（保留原有方法）
+    static func extractMetadata(from videoURL: URL) -> [String: Any]? {
+        let asset = AVAsset(url: videoURL)
+        var metadata: [String: Any] = [:]
+        
+        // 提取通用元数据
+        for item in asset.commonMetadata {
+            if let key = item.commonKey?.rawValue,
+               let value = item.value {
+                metadata[key] = value
+            }
+        }
+        
+        // 提取QuickTime元数据
+        for format in asset.availableMetadataFormats {
+            let items = asset.metadata(forFormat: format)
+            for item in items {
+                if let key = item.key as? String,
+                   let value = item.value {
+                    metadata[key] = value
+                }
+            }
+        }
+        
+        return metadata.isEmpty ? nil : metadata
+    }
+    
+    // 提取创建时间
+    static func extractCreationDate(from videoURL: URL) -> Date? {
+        let asset = AVAsset(url: videoURL)
+        
+        // 方法1: 从commonMetadata获取
+        for item in asset.commonMetadata {
+            if item.commonKey == .commonKeyCreationDate {
+                if let dateString = item.stringValue {
+                    let formatter = ISO8601DateFormatter()
+                    return formatter.date(from: dateString)
+                } else if let date = item.dateValue {
+                    return date
+                }
+            }
+        }
+        
+        // 方法2: 从文件属性获取
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: videoURL.path),
+           let creationDate = attributes[.creationDate] as? Date {
+            return creationDate
+        }
+        
+        return nil
+    }
+    
+    // 提取GPS位置信息
+    static func extractGPSLocation(from videoURL: URL) -> (latitude: Double, longitude: Double)? {
+        let asset = AVAsset(url: videoURL)
+        
+        for item in asset.commonMetadata {
+            if item.commonKey == .commonKeyLocation {
+                if let locationString = item.stringValue {
+                    // 解析位置字符串 (格式: "+37.7749-122.4194/")
+                    return parseLocationString(locationString)
+                }
+            }
+        }
+        
+        // QuickTime格式的GPS
+        for format in asset.availableMetadataFormats {
+            let items = asset.metadata(forFormat: format)
+            for item in items {
+                if let key = item.key as? String {
+                    if key.contains("GPS") || key.contains("location") {
+                        if let value = item.value {
+                            print("GPS元数据: \(key) = \(value)")
+                        }
+                    }
+                }
+            }
+        }
+        
+        return nil
+    }
+    
+    // 解析位置字符串
+    private static func parseLocationString(_ locationString: String) -> (latitude: Double, longitude: Double)? {
+        // QuickTime位置格式: "+37.7749-122.4194/" 或类似格式
+        let cleanString = locationString.replacingOccurrences(of: "/", with: "")
+        
+        // 尝试正则匹配
+        let pattern = "([+-]?\\d+\\.?\\d*)([+-]\\d+\\.?\\d*)"
+        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            let nsString = cleanString as NSString
+            let results = regex.matches(in: cleanString, options: [], range: NSRange(location: 0, length: nsString.length))
+            
+            if let match = results.first, match.numberOfRanges >= 3 {
+                let latString = nsString.substring(with: match.range(at: 1))
+                let lonString = nsString.substring(with: match.range(at: 2))
+                
+                if let lat = Double(latString), let lon = Double(lonString) {
+                    return (lat, lon)
+                }
+            }
+        }
+        
+        return nil
+    }
+    
+    // 提取视频信息（分辨率、时长、编码等）
+    static func extractVideoInfo(from videoURL: URL) -> (duration: Double, width: Int, height: Int, codec: String?)? {
+        let asset = AVAsset(url: videoURL)
+        
+        guard let track = asset.tracks(withMediaType: .video).first else {
+            return nil
+        }
+        
+        let duration = asset.duration.seconds
+        let size = track.naturalSize
+        let width = Int(size.width)
+        let height = Int(size.height)
+        
+        // 提取编码格式
+        var codec: String?
+        if let formatDescriptions = track.formatDescriptions as? [CMFormatDescription] {
+            for description in formatDescriptions {
+                let codecType = CMFormatDescriptionGetMediaSubType(description)
+                codec = fourCharCodeToString(codecType)
+            }
+        }
+        
+        return (duration, width, height, codec)
+    }
+    
+    // 将FourCC转换为字符串
+    private static func fourCharCodeToString(_ code: FourCharCode) -> String {
+        let bytes: [CChar] = [
+            CChar((code >> 24) & 0xff),
+            CChar((code >> 16) & 0xff),
+            CChar((code >> 8) & 0xff),
+            CChar(code & 0xff),
+            0
+        ]
+        return String(cString: bytes)
+    }
+    
+    // 打印视频元数据信息（用于调试）
+    static func printMetadata(from videoURL: URL) {
+        print("🎬 视频元数据信息:")
+        print("   文件: \(videoURL.lastPathComponent)")
+        
+        // 创建时间
+        if let creationDate = extractCreationDate(from: videoURL) {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            print("   📅 创建时间: \(formatter.string(from: creationDate))")
+        } else {
+            print("   ⚠️ 未找到创建时间")
+        }
+        
+        // GPS位置
+        if let gps = extractGPSLocation(from: videoURL) {
+            print("   📍 GPS位置: 纬度 \(gps.latitude), 经度 \(gps.longitude)")
+        }
+        
+        // 视频信息
+        if let info = extractVideoInfo(from: videoURL) {
+            print("   📐 分辨率: \(info.width) x \(info.height)")
+            print("   ⏱️ 时长: \(String(format: "%.1f", info.duration))秒")
+            if let codec = info.codec {
+                print("   🎞️ 编码: \(codec)")
+            }
+        }
+        
+        // 其他元数据
+        let asset = AVAsset(url: videoURL)
+        print("   📦 元数据项数: \(asset.commonMetadata.count)")
+        
+        // 详细元数据（可选）
+        for item in asset.commonMetadata {
+            if let key = item.commonKey?.rawValue,
+               let value = item.stringValue ?? item.numberValue?.description ?? item.dateValue?.description {
+                print("   ℹ️ \(key): \(value)")
+            }
+        }
+    }
+    
+    // 检查视频是否包含元数据
+    static func hasMetadata(in videoURL: URL) -> Bool {
+        let asset = AVAsset(url: videoURL)
+        return !asset.commonMetadata.isEmpty || !asset.metadata.isEmpty
+    }
+    
+    // 检查是否包含创建时间
+    static func hasCreationDate(in videoURL: URL) -> Bool {
+        return extractCreationDate(from: videoURL) != nil
+    }
+}
+
+// MARK: - EXIF 数据处理工具
+class EXIFHelper {
+    // 完整的图片元数据结构
+    struct CompleteMetadata: Codable {
+        // 基本信息
+        let fileSize: Int64
+        let creationDate: String?  // 🔑 从PHAsset获取的真实创建时间
+        
+        // 图片尺寸
+        let pixelWidth: Int?
+        let pixelHeight: Int?
+        let orientation: Int?  // EXIF方向
+        
+        // 拍摄信息
+        let dateTimeOriginal: String?  // EXIF中的拍摄时间
+        let dateTimeDigitized: String?
+        
+        // GPS位置
+        let gpsLatitude: Double?
+        let gpsLongitude: Double?
+        let gpsAltitude: Double?
+        
+        // 相机信息
+        let make: String?  // 相机制造商
+        let model: String?  // 相机型号
+        let lensMake: String?
+        let lensModel: String?
+        
+        // 拍摄参数
+        let fNumber: Double?  // 光圈值
+        let exposureTime: String?  // 曝光时间
+        let iso: Int?  // ISO感光度
+        let focalLength: Double?  // 焦距
+        let flash: String?  // 闪光灯
+        
+        // 颜色空间和格式
+        let colorSpace: String?
+        let profileName: String?
+        let dpiWidth: Int?
+        let dpiHeight: Int?
+        
+        // 软件信息
+        let software: String?
+        
+        // 完整EXIF数据
+        let exifData: [String: String]?
+    }
+    
+    // 提取完整的图片元数据
+    static func extractCompleteMetadata(from imageData: Data, asset: PHAsset? = nil) -> CompleteMetadata {
+        let fileSize = Int64(imageData.count)
+        
+        // 创建日期（优先使用PHAsset的creationDate）
+        var creationDateString: String?
+        if let assetCreationDate = asset?.creationDate {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            creationDateString = formatter.string(from: assetCreationDate)
+        }
+        
+        // 提取EXIF数据
+        guard let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [String: Any] else {
+            // 如果没有EXIF数据，返回基本信息
+            return CompleteMetadata(
+                fileSize: fileSize,
+                creationDate: creationDateString,
+                pixelWidth: nil,
+                pixelHeight: nil,
+                orientation: nil,
+                dateTimeOriginal: nil,
+                dateTimeDigitized: nil,
+                gpsLatitude: nil,
+                gpsLongitude: nil,
+                gpsAltitude: nil,
+                make: nil,
+                model: nil,
+                lensMake: nil,
+                lensModel: nil,
+                fNumber: nil,
+                exposureTime: nil,
+                iso: nil,
+                focalLength: nil,
+                flash: nil,
+                colorSpace: nil,
+                profileName: nil,
+                dpiWidth: nil,
+                dpiHeight: nil,
+                software: nil,
+                exifData: nil
+            )
+        }
+        
+        // 图片尺寸
+        let pixelWidth = properties[kCGImagePropertyPixelWidth as String] as? Int
+        let pixelHeight = properties[kCGImagePropertyPixelHeight as String] as? Int
+        let orientation = properties[kCGImagePropertyOrientation as String] as? Int
+        
+        // DPI
+        let dpiWidth = properties[kCGImagePropertyDPIWidth as String] as? Int
+        let dpiHeight = properties[kCGImagePropertyDPIHeight as String] as? Int
+        
+        // 颜色空间
+        let colorSpace = properties[kCGImagePropertyColorModel as String] as? String
+        let profileName = properties[kCGImagePropertyProfileName as String] as? String
+        
+        // EXIF字典
+        let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+        let gps = properties[kCGImagePropertyGPSDictionary as String] as? [String: Any]
+        
+        // 拍摄时间
+        var dateTimeOriginal: String?
+        var dateTimeDigitized: String?
+        if let exif = exif {
+            dateTimeOriginal = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String
+            dateTimeDigitized = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String
+        }
+        
+        // GPS位置
+        var gpsLatitude: Double?
+        var gpsLongitude: Double?
+        var gpsAltitude: Double?
+        if let gps = gps {
+            if let lat = gps[kCGImagePropertyGPSLatitude as String] as? Double,
+               let latRef = gps[kCGImagePropertyGPSLatitudeRef as String] as? String {
+                gpsLatitude = latRef == "N" ? lat : -lat
+            }
+            if let lon = gps[kCGImagePropertyGPSLongitude as String] as? Double,
+               let lonRef = gps[kCGImagePropertyGPSLongitudeRef as String] as? String {
+                gpsLongitude = lonRef == "E" ? lon : -lon
+            }
+            gpsAltitude = gps[kCGImagePropertyGPSAltitude as String] as? Double
+        }
+        
+        // 相机信息
+        var make: String?
+        var model: String?
+        var lensMake: String?
+        var lensModel: String?
+        var software: String?
+        
+        if let tiff = tiff {
+            make = tiff[kCGImagePropertyTIFFMake as String] as? String
+            model = tiff[kCGImagePropertyTIFFModel as String] as? String
+            software = tiff[kCGImagePropertyTIFFSoftware as String] as? String
+        }
+        
+        if let exif = exif {
+            lensMake = exif[kCGImagePropertyExifLensMake as String] as? String
+            lensModel = exif[kCGImagePropertyExifLensModel as String] as? String
+        }
+        
+        // 拍摄参数
+        var fNumber: Double?
+        var exposureTime: String?
+        var iso: Int?
+        var focalLength: Double?
+        var flash: String?
+        
+        if let exif = exif {
+            fNumber = exif[kCGImagePropertyExifFNumber as String] as? Double
+            
+            if let expTime = exif[kCGImagePropertyExifExposureTime as String] as? Double {
+                if expTime < 1 {
+                    exposureTime = "1/\(Int(1/expTime))"
+                } else {
+                    exposureTime = "\(expTime)s"
+                }
+            }
+            
+            if let isoArray = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [Int], let firstISO = isoArray.first {
+                iso = firstISO
+            }
+            
+            focalLength = exif[kCGImagePropertyExifFocalLength as String] as? Double
+            
+            if let flashValue = exif[kCGImagePropertyExifFlash as String] as? Int {
+                flash = flashValue == 0 ? "No Flash" : "Flash"
+            }
+        }
+        
+        // 转换完整EXIF为可序列化的字典
+        var exifDict: [String: String] = [:]
+        
+        func addToDict(_ dict: [String: Any], prefix: String = "") {
+            for (key, value) in dict {
+                let fullKey = prefix.isEmpty ? key : "\(prefix).\(key)"
+                if let stringValue = value as? String {
+                    exifDict[fullKey] = stringValue
+                } else if let numberValue = value as? NSNumber {
+                    exifDict[fullKey] = numberValue.description
+                } else if let arrayValue = value as? [Any] {
+                    exifDict[fullKey] = "\(arrayValue)"
+                }
+            }
+        }
+        
+        if let exif = exif {
+            addToDict(exif, prefix: "EXIF")
+        }
+        if let tiff = tiff {
+            addToDict(tiff, prefix: "TIFF")
+        }
+        if let gps = gps {
+            addToDict(gps, prefix: "GPS")
+        }
+        
+        return CompleteMetadata(
+            fileSize: fileSize,
+            creationDate: creationDateString,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            orientation: orientation,
+            dateTimeOriginal: dateTimeOriginal,
+            dateTimeDigitized: dateTimeDigitized,
+            gpsLatitude: gpsLatitude,
+            gpsLongitude: gpsLongitude,
+            gpsAltitude: gpsAltitude,
+            make: make,
+            model: model,
+            lensMake: lensMake,
+            lensModel: lensModel,
+            fNumber: fNumber,
+            exposureTime: exposureTime,
+            iso: iso,
+            focalLength: focalLength,
+            flash: flash,
+            colorSpace: colorSpace,
+            profileName: profileName,
+            dpiWidth: dpiWidth,
+            dpiHeight: dpiHeight,
+            software: software,
+            exifData: exifDict.isEmpty ? nil : exifDict
+        )
+    }
+    
+    // 从图片数据中提取EXIF信息
+    static func extractEXIFData(from imageData: Data) -> [String: Any]? {
+        guard let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+            print("❌ 无法创建图片源")
+            return nil
+        }
+        
+        guard let imageProperties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [String: Any] else {
+            print("❌ 无法读取图片属性")
+            return nil
+        }
+        
+        return imageProperties
+    }
+    
+    // 提取拍摄时间
+    static func extractDateTime(from exifData: [String: Any]) -> String? {
+        // 优先从EXIF字典中获取
+        if let exif = exifData[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            // DateTimeOriginal: 原始拍摄时间
+            if let dateTime = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String {
+                return dateTime
+            }
+            // DateTime: 文件修改时间
+            if let dateTime = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String {
+                return dateTime
+            }
+        }
+        
+        // 从TIFF字典获取
+        if let tiff = exifData[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            if let dateTime = tiff[kCGImagePropertyTIFFDateTime as String] as? String {
+                return dateTime
+            }
+        }
+        
+        return nil
+    }
+    
+    // 提取GPS位置信息
+    static func extractGPSInfo(from exifData: [String: Any]) -> (latitude: Double, longitude: Double)? {
+        guard let gps = exifData[kCGImagePropertyGPSDictionary as String] as? [String: Any] else {
+            return nil
+        }
+        
+        guard let latitude = gps[kCGImagePropertyGPSLatitude as String] as? Double,
+              let latitudeRef = gps[kCGImagePropertyGPSLatitudeRef as String] as? String,
+              let longitude = gps[kCGImagePropertyGPSLongitude as String] as? Double,
+              let longitudeRef = gps[kCGImagePropertyGPSLongitudeRef as String] as? String else {
+            return nil
+        }
+        
+        let lat = latitudeRef == "N" ? latitude : -latitude
+        let lon = longitudeRef == "E" ? longitude : -longitude
+        
+        return (lat, lon)
+    }
+    
+    // 提取相机信息
+    static func extractCameraInfo(from exifData: [String: Any]) -> (make: String?, model: String?)? {
+        guard let tiff = exifData[kCGImagePropertyTIFFDictionary as String] as? [String: Any] else {
+            return nil
+        }
+        
+        let make = tiff[kCGImagePropertyTIFFMake as String] as? String
+        let model = tiff[kCGImagePropertyTIFFModel as String] as? String
+        
+        return (make, model)
+    }
+    
+    // 打印EXIF信息（用于调试）
+    static func printEXIFInfo(from imageData: Data) {
+        guard let exifData = extractEXIFData(from: imageData) else {
+            print("⚠️ 图片不包含EXIF数据")
+            return
+        }
+        
+        print("📸 EXIF数据信息:")
+        
+        // 拍摄时间
+        if let dateTime = extractDateTime(from: exifData) {
+            print("   📅 拍摄时间: \(dateTime)")
+        }
+        
+        // GPS位置
+        if let gps = extractGPSInfo(from: exifData) {
+            print("   📍 GPS位置: 纬度 \(gps.latitude), 经度 \(gps.longitude)")
+        }
+        
+        // 相机信息
+        if let camera = extractCameraInfo(from: exifData) {
+            if let make = camera.make {
+                print("   📷 相机品牌: \(make)")
+            }
+            if let model = camera.model {
+                print("   📷 相机型号: \(model)")
+            }
+        }
+        
+        // 图片尺寸
+        if let width = exifData[kCGImagePropertyPixelWidth as String] as? Int,
+           let height = exifData[kCGImagePropertyPixelHeight as String] as? Int {
+            print("   📐 图片尺寸: \(width) x \(height)")
+        }
+        
+        // 方向
+        if let orientation = exifData[kCGImagePropertyOrientation as String] as? Int {
+            print("   🔄 方向: \(orientation)")
+        }
+    }
+    
+    // 检查数据是否包含EXIF
+    static func hasEXIFData(in imageData: Data) -> Bool {
+        return extractEXIFData(from: imageData) != nil
+    }
+}
+
+// MARK: - Live Photo 完整元数据结构
+struct LivePhotoCompleteMetadata: Codable {
+    let imageMetadata: EXIFHelper.CompleteMetadata
+    let videoMetadata: VideoMetadataHelper.CompleteMetadata
+}
+
 // MARK: - 上传进度代理
 class UploadDelegate: NSObject, URLSessionTaskDelegate {
     var progressHandler: ((Double, Int64, Int64, Double) -> Void)?
@@ -724,12 +1481,14 @@ class UploadDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-// MARK: - 流式上传 MultipartForm 输入流
+// MARK: - 流式上传 MultipartForm 输入流（支持元数据）
 class MultipartFormInputStream: InputStream {
     private enum StreamState {
         case notOpen
         case header
         case fileData
+        case metadataHeader
+        case metadataData
         case footer
         case closed
     }
@@ -739,12 +1498,16 @@ class MultipartFormInputStream: InputStream {
     private let boundary: String
     private let filename: String
     private let contentType: String
+    private let metadata: Data?  // 🔑 新增：元数据JSON
     
     private var headerData: Data?
+    private var metadataHeaderData: Data?
     private var footerData: Data?
     private var fileInputStream: InputStream?
     
     private var headerPosition = 0
+    private var metadataHeaderPosition = 0
+    private var metadataDataPosition = 0
     private var footerPosition = 0
     
     private var _streamStatus: Stream.Status = .notOpen
@@ -753,20 +1516,30 @@ class MultipartFormInputStream: InputStream {
     // 计算总长度
     private(set) var totalLength: Int64 = 0
     
-    init(fileURL: URL, boundary: String, filename: String, contentType: String) {
+    init(fileURL: URL, boundary: String, filename: String, contentType: String, metadata: Data? = nil) {
         self.fileURL = fileURL
         self.boundary = boundary
         self.filename = filename
         self.contentType = contentType
+        self.metadata = metadata
         
         super.init(data: Data())
         
-        // 准备头部数据
+        // 准备文件头部数据
         var header = ""
         header += "--\(boundary)\r\n"
         header += "Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n"
         header += "Content-Type: \(contentType)\r\n\r\n"
         self.headerData = header.data(using: .utf8)
+        
+        // 准备元数据头部（如果有元数据）
+        if let metadata = metadata {
+            var metadataHeader = "\r\n"
+            metadataHeader += "--\(boundary)\r\n"
+            metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
+            metadataHeader += "Content-Type: application/json\r\n\r\n"
+            self.metadataHeaderData = metadataHeader.data(using: .utf8)
+        }
         
         // 准备尾部数据
         let footer = "\r\n--\(boundary)--\r\n"
@@ -776,7 +1549,15 @@ class MultipartFormInputStream: InputStream {
         if let headerData = self.headerData,
            let footerData = self.footerData,
            let fileSize = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64 {
-            self.totalLength = Int64(headerData.count) + fileSize + Int64(footerData.count)
+            var length = Int64(headerData.count) + fileSize + Int64(footerData.count)
+            
+            // 如果有元数据，加上元数据的长度
+            if let metadataHeaderData = self.metadataHeaderData,
+               let metadata = self.metadata {
+                length += Int64(metadataHeaderData.count) + Int64(metadata.count)
+            }
+            
+            self.totalLength = length
         }
     }
     
@@ -831,11 +1612,47 @@ class MultipartFormInputStream: InputStream {
                 // 文件读取完成
                 fileInputStream.close()
                 self.fileInputStream = nil
-                state = .footer
+                
+                // 如果有元数据，继续读取元数据，否则读取尾部
+                if metadataHeaderData != nil {
+                    state = .metadataHeader
+                } else {
+                    state = .footer
+                }
             } else {
                 // 读取错误
                 _streamError = fileInputStream.streamError
                 return -1
+            }
+        }
+        
+        // 读取元数据头部
+        if state == .metadataHeader, let metadataHeaderData = metadataHeaderData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadataHeaderData.count - metadataHeaderPosition)
+            if bytesToRead > 0 {
+                metadataHeaderData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataHeaderPosition..<(metadataHeaderPosition + bytesToRead))
+                metadataHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataHeaderPosition >= metadataHeaderData.count {
+                    state = .metadataData
+                }
+            }
+        }
+        
+        // 读取元数据内容
+        if state == .metadataData, let metadata = metadata, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadata.count - metadataDataPosition)
+            if bytesToRead > 0 {
+                metadata.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataDataPosition..<(metadataDataPosition + bytesToRead))
+                metadataDataPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataDataPosition >= metadata.count {
+                    state = .footer
+                }
             }
         }
         
@@ -903,7 +1720,230 @@ class MultipartFormInputStream: InputStream {
     }
 }
 
-// MARK: - Live Photo 流式上传输入流（支持图片Data + 视频文件URL）
+// MARK: - 图片上传输入流（支持图片Data + 元数据JSON）
+class ImageMultipartInputStream: InputStream {
+    private enum StreamState {
+        case notOpen
+        case imageHeader
+        case imageData
+        case metadataHeader
+        case metadataData
+        case footer
+        case closed
+    }
+    
+    private var state: StreamState = .notOpen
+    private let imageData: Data
+    private let metadata: Data?
+    private let boundary: String
+    private let filename: String
+    private let contentType: String
+    
+    private var imageHeaderData: Data?
+    private var metadataHeaderData: Data?
+    private var footerData: Data?
+    
+    private var imageHeaderPosition = 0
+    private var imageDataPosition = 0
+    private var metadataHeaderPosition = 0
+    private var metadataDataPosition = 0
+    private var footerPosition = 0
+    
+    private var _streamStatus: Stream.Status = .notOpen
+    private var _streamError: Error?
+    
+    // 计算总长度
+    private(set) var totalLength: Int64 = 0
+    
+    init(imageData: Data, boundary: String, filename: String, contentType: String, metadata: Data? = nil) {
+        self.imageData = imageData
+        self.boundary = boundary
+        self.filename = filename
+        self.contentType = contentType
+        self.metadata = metadata
+        
+        super.init(data: Data())
+        
+        // 准备图片头部
+        var imageHeader = ""
+        imageHeader += "--\(boundary)\r\n"
+        imageHeader += "Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n"
+        imageHeader += "Content-Type: \(contentType)\r\n\r\n"
+        self.imageHeaderData = imageHeader.data(using: .utf8)
+        
+        // 准备元数据头部（如果有）
+        if let metadata = metadata {
+            var metadataHeader = "\r\n"
+            metadataHeader += "--\(boundary)\r\n"
+            metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
+            metadataHeader += "Content-Type: application/json\r\n\r\n"
+            self.metadataHeaderData = metadataHeader.data(using: .utf8)
+        }
+        
+        // 准备尾部
+        let footer = "\r\n--\(boundary)--\r\n"
+        self.footerData = footer.data(using: .utf8)
+        
+        // 计算总长度
+        if let imageHeaderData = self.imageHeaderData,
+           let footerData = self.footerData {
+            var length = Int64(imageHeaderData.count) + Int64(imageData.count) + Int64(footerData.count)
+            
+            if let metadataHeaderData = self.metadataHeaderData,
+               let metadata = self.metadata {
+                length += Int64(metadataHeaderData.count) + Int64(metadata.count)
+            }
+            
+            self.totalLength = length
+        }
+    }
+    
+    override func open() {
+        guard state == .notOpen else { return }
+        state = .imageHeader
+        _streamStatus = .open
+    }
+    
+    override func close() {
+        state = .closed
+        _streamStatus = .closed
+    }
+    
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int {
+        guard _streamStatus == .open else { return -1 }
+        
+        var totalBytesRead = 0
+        var remainingLength = maxLength
+        
+        // 读取图片头部
+        if state == .imageHeader, let imageHeaderData = imageHeaderData {
+            let bytesToRead = min(remainingLength, imageHeaderData.count - imageHeaderPosition)
+            if bytesToRead > 0 {
+                imageHeaderData.copyBytes(to: buffer, from: imageHeaderPosition..<(imageHeaderPosition + bytesToRead))
+                imageHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if imageHeaderPosition >= imageHeaderData.count {
+                    state = .imageData
+                }
+            }
+        }
+        
+        // 读取图片数据
+        if state == .imageData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, imageData.count - imageDataPosition)
+            if bytesToRead > 0 {
+                imageData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: imageDataPosition..<(imageDataPosition + bytesToRead))
+                imageDataPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if imageDataPosition >= imageData.count {
+                    // 图片读取完成，判断是否有元数据
+                    if metadataHeaderData != nil {
+                        state = .metadataHeader
+                    } else {
+                        state = .footer
+                    }
+                }
+            }
+        }
+        
+        // 读取元数据头部
+        if state == .metadataHeader, let metadataHeaderData = metadataHeaderData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadataHeaderData.count - metadataHeaderPosition)
+            if bytesToRead > 0 {
+                metadataHeaderData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataHeaderPosition..<(metadataHeaderPosition + bytesToRead))
+                metadataHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataHeaderPosition >= metadataHeaderData.count {
+                    state = .metadataData
+                }
+            }
+        }
+        
+        // 读取元数据内容
+        if state == .metadataData, let metadata = metadata, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadata.count - metadataDataPosition)
+            if bytesToRead > 0 {
+                metadata.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataDataPosition..<(metadataDataPosition + bytesToRead))
+                metadataDataPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataDataPosition >= metadata.count {
+                    state = .footer
+                }
+            }
+        }
+        
+        // 读取尾部
+        if state == .footer, let footerData = footerData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, footerData.count - footerPosition)
+            if bytesToRead > 0 {
+                footerData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: footerPosition..<(footerPosition + bytesToRead))
+                footerPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                
+                if footerPosition >= footerData.count {
+                    state = .closed
+                    _streamStatus = .atEnd
+                }
+            }
+        }
+        
+        return totalBytesRead
+    }
+    
+    override func getBuffer(_ buffer: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, length len: UnsafeMutablePointer<Int>) -> Bool {
+        return false
+    }
+    
+    override var hasBytesAvailable: Bool {
+        return _streamStatus == .open && state != .closed
+    }
+    
+    override var streamStatus: Stream.Status {
+        return _streamStatus
+    }
+    
+    override var streamError: Error? {
+        return _streamError
+    }
+    
+    // MARK: - Stream 抽象方法实现（必需）
+    private weak var _delegate: StreamDelegate?
+    
+    override var delegate: StreamDelegate? {
+        get {
+            return _delegate
+        }
+        set {
+            _delegate = newValue
+        }
+    }
+    
+    override func schedule(in aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 由 URLSession 管理
+    }
+    
+    override func remove(from aRunLoop: RunLoop, forMode mode: RunLoop.Mode) {
+        // 由 URLSession 管理
+    }
+    
+    override func property(forKey key: Stream.PropertyKey) -> Any? {
+        return nil
+    }
+    
+    override func setProperty(_ property: Any?, forKey key: Stream.PropertyKey) -> Bool {
+        return false
+    }
+}
+
+// MARK: - Live Photo 流式上传输入流（支持图片Data + 视频文件URL + 元数据）
 class LivePhotoMultipartInputStream: InputStream {
     private enum StreamState {
         case notOpen
@@ -912,6 +1952,8 @@ class LivePhotoMultipartInputStream: InputStream {
         case videoHeader
         case videoData
         case typeField
+        case metadataHeader
+        case metadataData
         case footer
         case closed
     }
@@ -922,10 +1964,12 @@ class LivePhotoMultipartInputStream: InputStream {
     private let boundary: String
     private let imageFileName: String
     private let videoFileName: String
+    private let metadata: Data?  // 🔑 新增：元数据JSON
     
     private var imageHeaderData: Data?
     private var videoHeaderData: Data?
     private var typeFieldData: Data?
+    private var metadataHeaderData: Data?
     private var footerData: Data?
     private var videoInputStream: InputStream?
     
@@ -933,6 +1977,8 @@ class LivePhotoMultipartInputStream: InputStream {
     private var imageDataPosition = 0
     private var videoHeaderPosition = 0
     private var typeFieldPosition = 0
+    private var metadataHeaderPosition = 0
+    private var metadataDataPosition = 0
     private var footerPosition = 0
     
     private var _streamStatus: Stream.Status = .notOpen
@@ -941,12 +1987,13 @@ class LivePhotoMultipartInputStream: InputStream {
     // 计算总长度
     private(set) var totalLength: Int64 = 0
     
-    init(imageData: Data, videoURL: URL, boundary: String, imageFileName: String, videoFileName: String) {
+    init(imageData: Data, videoURL: URL, boundary: String, imageFileName: String, videoFileName: String, metadata: Data? = nil) {
         self.imageData = imageData
         self.videoURL = videoURL
         self.boundary = boundary
         self.imageFileName = imageFileName
         self.videoFileName = videoFileName
+        self.metadata = metadata
         
         super.init(data: Data())
         
@@ -971,8 +2018,17 @@ class LivePhotoMultipartInputStream: InputStream {
         typeField += "livephoto\r\n"
         self.typeFieldData = typeField.data(using: .utf8)
         
+        // 准备元数据头部（如果有）
+        if let metadata = metadata {
+            var metadataHeader = "\r\n"
+            metadataHeader += "--\(boundary)\r\n"
+            metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
+            metadataHeader += "Content-Type: application/json\r\n\r\n"
+            self.metadataHeaderData = metadataHeader.data(using: .utf8)
+        }
+        
         // 准备尾部数据
-        let footer = "--\(boundary)--\r\n"
+        let footer = "\r\n--\(boundary)--\r\n"
         self.footerData = footer.data(using: .utf8)
         
         // 计算总长度
@@ -981,12 +2037,20 @@ class LivePhotoMultipartInputStream: InputStream {
            let typeFieldData = self.typeFieldData,
            let footerData = self.footerData,
            let videoSize = try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64 {
-            self.totalLength = Int64(imageHeaderData.count) + 
-                              Int64(imageData.count) + 
-                              Int64(videoHeaderData.count) + 
-                              videoSize + 
-                              Int64(typeFieldData.count) + 
-                              Int64(footerData.count)
+            var length = Int64(imageHeaderData.count) + 
+                        Int64(imageData.count) + 
+                        Int64(videoHeaderData.count) + 
+                        videoSize + 
+                        Int64(typeFieldData.count) + 
+                        Int64(footerData.count)
+            
+            // 如果有元数据，加上元数据的长度
+            if let metadataHeaderData = self.metadataHeaderData,
+               let metadata = self.metadata {
+                length += Int64(metadataHeaderData.count) + Int64(metadata.count)
+            }
+            
+            self.totalLength = length
         }
     }
     
@@ -1086,6 +2150,41 @@ class LivePhotoMultipartInputStream: InputStream {
                 remainingLength -= bytesToRead
                 
                 if typeFieldPosition >= typeFieldData.count {
+                    // 如果有元数据，继续读取元数据，否则读取尾部
+                    if metadataHeaderData != nil {
+                        state = .metadataHeader
+                    } else {
+                        state = .footer
+                    }
+                }
+            }
+        }
+        
+        // 读取元数据头部
+        if state == .metadataHeader, let metadataHeaderData = metadataHeaderData, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadataHeaderData.count - metadataHeaderPosition)
+            if bytesToRead > 0 {
+                metadataHeaderData.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataHeaderPosition..<(metadataHeaderPosition + bytesToRead))
+                metadataHeaderPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataHeaderPosition >= metadataHeaderData.count {
+                    state = .metadataData
+                }
+            }
+        }
+        
+        // 读取元数据内容
+        if state == .metadataData, let metadata = metadata, remainingLength > 0 {
+            let bytesToRead = min(remainingLength, metadata.count - metadataDataPosition)
+            if bytesToRead > 0 {
+                metadata.copyBytes(to: buffer.advanced(by: totalBytesRead), from: metadataDataPosition..<(metadataDataPosition + bytesToRead))
+                metadataDataPosition += bytesToRead
+                totalBytesRead += bytesToRead
+                remainingLength -= bytesToRead
+                
+                if metadataDataPosition >= metadata.count {
                     state = .footer
                 }
             }
@@ -1188,6 +2287,7 @@ struct MediaItem: Identifiable {
     // 文件信息
     var fileName: String = ""  // 原始文件名
     var fileSize: Int64 = 0  // 文件大小（字节）
+    var creationDate: Date?  // 🔑 原始创建时间（从PHAsset获取，不是临时文件时间）
     
     // Live Photo 相关数据
     var livePhotoImageData: Data?
@@ -1247,6 +2347,7 @@ struct ContentView: View {
     @State private var isLivePhoto: Bool = false
     @State private var livePhotoVideoURL: URL?
     @State private var livePhotoImageData: Data?
+    @State private var selectedAsset: PHAsset?  // 🔑 保存当前选中的 PHAsset
     
     // 视频相关状态
     @State private var isVideo: Bool = false
@@ -2223,6 +3324,11 @@ struct ContentView: View {
             return
         }
         
+        // 🔑 保存当前选中的 PHAsset，用于后续元数据提取
+        await MainActor.run {
+            self.selectedAsset = asset
+        }
+        
         // 检查是否有相册访问权限
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if status != .authorized {
@@ -2469,6 +3575,7 @@ struct ContentView: View {
         self.isLivePhoto = false
         self.livePhotoVideoURL = nil
         self.livePhotoImageData = nil
+        self.selectedAsset = nil
         self.isVideo = false
         self.videoURL = nil
         self.videoThumbnail = nil
@@ -2783,6 +3890,7 @@ struct ContentView: View {
                 url: nil,  // 不加载完整 URL
                 duration: metadata.duration,
                 fileName: metadata.fileName,
+                creationDate: metadata.creationDate,  // 🔑 保存原始创建时间
                 photoPickerItem: photoItem,
                 asset: asset,
                 isDataLoaded: false  // 标记未加载完整数据
@@ -2825,6 +3933,7 @@ struct ContentView: View {
                 type: .livePhoto,
                 thumbnail: thumbnail,
                 fileName: metadata.fileName,
+                creationDate: metadata.creationDate,  // 🔑 保存原始创建时间
                 livePhotoImageData: nil,
                 livePhotoVideoURL: nil,
                 photoPickerItem: photoItem,
@@ -2870,6 +3979,7 @@ struct ContentView: View {
                 thumbnail: thumbnail,
                 data: nil,
                 fileName: metadata.fileName,
+                creationDate: metadata.creationDate,  // 🔑 保存原始创建时间
                 photoPickerItem: photoItem,
                 asset: asset,
                 isDataLoaded: false
@@ -3142,25 +4252,41 @@ struct ContentView: View {
         switch item.type {
         case .image:
             // 加载完整图片数据
-            if let photoItem = item.photoPickerItem {
-                // 方案1：从 PhotoPickerItem 加载
-                if let data = try? await photoItem.loadTransferable(type: Data.self) {
-                    item.data = data
-                    item.isDataLoaded = true
-                    print("✅ 图片完整数据加载成功（从 PhotoPickerItem）: \(data.count) 字节")
-                } else {
-                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载图片数据"])
-                }
-            } else if let asset = item.asset {
-                // 方案2：从 PHAsset 加载（用于自定义选择器）
-                print("📥 从 PHAsset 加载图片数据: \(item.fileName)")
-                let imageData = await loadImageData(from: asset)
+            // 🔥 优先使用PHAsset方式，因为它能保留完整的EXIF数据
+            if let asset = item.asset {
+                // 方案1：从 PHAsset 加载（优先，保留EXIF）
+                print("📥 从 PHAsset 加载图片数据（保留EXIF）: \(item.fileName)")
+                let imageData = await loadImageDataWithEXIF(from: asset)
                 if let imageData = imageData {
                     item.data = imageData
                     item.isDataLoaded = true
-                    print("✅ 图片完整数据加载成功（从 PHAsset）: \(imageData.count) 字节")
+                    
+                    // 验证EXIF数据
+                    if EXIFHelper.hasEXIFData(in: imageData) {
+                        print("✅ 图片完整数据加载成功（从 PHAsset，包含EXIF）: \(imageData.count) 字节")
+                        EXIFHelper.printEXIFInfo(from: imageData)
+                    } else {
+                        print("⚠️ 图片完整数据加载成功（从 PHAsset）: \(imageData.count) 字节，但不包含EXIF数据")
+                    }
                 } else {
                     throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法从 PHAsset 加载图片数据"])
+                }
+            } else if let photoItem = item.photoPickerItem {
+                // 方案2：降级到 PhotoPickerItem（可能丢失EXIF）
+                print("⚠️ 从 PhotoPickerItem 加载（可能丢失EXIF）")
+                if let data = try? await photoItem.loadTransferable(type: Data.self) {
+                    item.data = data
+                    item.isDataLoaded = true
+                    
+                    // 验证EXIF数据
+                    if EXIFHelper.hasEXIFData(in: data) {
+                        print("✅ 图片完整数据加载成功（从 PhotoPickerItem，包含EXIF）: \(data.count) 字节")
+                        EXIFHelper.printEXIFInfo(from: data)
+                    } else {
+                        print("⚠️ 图片完整数据加载成功（从 PhotoPickerItem）: \(data.count) 字节，但不包含EXIF数据")
+                    }
+                } else {
+                    throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法加载图片数据"])
                 }
             } else {
                 throw NSError(domain: "LoadError", code: -1, userInfo: [NSLocalizedDescriptionKey: "缺少 PhotoPickerItem 或 PHAsset"])
@@ -3317,37 +4443,72 @@ struct ContentView: View {
         return formatter.string(fromByteCount: size)
     }
     
-    // 从 PHAsset 加载图片数据
-    private func loadImageData(from asset: PHAsset) async -> Data? {
+    // 从 PHAsset 加载图片数据（保留EXIF）
+    private func loadImageDataWithEXIF(from asset: PHAsset) async -> Data? {
         return await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.deliveryMode = .highQualityFormat
             options.isNetworkAccessAllowed = true
             options.isSynchronous = false
+            // 🔑 关键：不进行任何格式转换，保留原始数据和EXIF
+            options.resizeMode = .none
+            options.isNetworkAccessAllowed = true
             
-            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, dataUTI, orientation, info in
                 if let data = data {
-                    print("✅ 成功获取图片数据: \(data.count) 字节")
+                    print("✅ 成功获取图片数据（包含EXIF）: \(data.count) 字节")
+                    if let uti = dataUTI {
+                        print("   格式: \(uti)")
+                    }
+                    print("   方向: \(orientation.rawValue)")
+                    
+                    // 验证EXIF数据
+                    if EXIFHelper.hasEXIFData(in: data) {
+                        print("   ✅ 包含EXIF元数据")
+                    } else {
+                        print("   ⚠️ 不包含EXIF元数据")
+                    }
+                    
                     continuation.resume(returning: data)
                 } else {
                     print("❌ 无法获取图片数据")
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        print("   错误: \(error.localizedDescription)")
+                    }
                     continuation.resume(returning: nil)
                 }
             }
         }
     }
     
-    // 从 PHAsset 加载视频 URL
+    // 从 PHAsset 加载图片数据（兼容旧方法）
+    private func loadImageData(from asset: PHAsset) async -> Data? {
+        return await loadImageDataWithEXIF(from: asset)
+    }
+    
+    // 从 PHAsset 加载视频 URL（保留元数据）
     private func loadVideoURL(from asset: PHAsset) async -> URL? {
         return await withCheckedContinuation { continuation in
             let options = PHVideoRequestOptions()
-            options.deliveryMode = .automatic
+            options.deliveryMode = .highQualityFormat  // 🔑 使用高质量格式保留元数据
             options.isNetworkAccessAllowed = true
             
             PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
                 if let urlAsset = avAsset as? AVURLAsset {
-                    print("✅ 成功获取视频 URL: \(urlAsset.url)")
-                    continuation.resume(returning: urlAsset.url)
+                    let videoURL = urlAsset.url
+                    print("✅ 成功获取视频 URL: \(videoURL)")
+                    
+                    // 验证视频元数据
+                    if VideoMetadataHelper.hasMetadata(in: videoURL) {
+                        print("   ✅ 视频包含元数据")
+                        if VideoMetadataHelper.hasCreationDate(in: videoURL) {
+                            print("   ✅ 包含创建时间")
+                        }
+                    } else {
+                        print("   ⚠️ 视频不包含元数据")
+                    }
+                    
+                    continuation.resume(returning: videoURL)
                 } else {
                     print("❌ 无法获取视频 URL")
                     continuation.resume(returning: nil)
@@ -3360,12 +4521,13 @@ struct ContentView: View {
     private func extractFullLivePhotoResources(asset: PHAsset, item: inout MediaItem) async {
         let imageManager = cachingImageManager  // 🔑 使用缓存管理器
         
-        // 提取图片资源
+        // 提取图片资源（保留EXIF）
         let imageData = await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.isSynchronous = true
             options.deliveryMode = .highQualityFormat
             options.isNetworkAccessAllowed = true
+            options.resizeMode = .none  // 🔑 不调整大小，保留原始数据和EXIF
             
             options.progressHandler = { progress, error, stop, info in
                 DispatchQueue.main.async {
@@ -3375,7 +4537,15 @@ struct ContentView: View {
                 }
             }
             
-            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, dataUTI, orientation, info in
+                if let data = data {
+                    // 验证EXIF数据
+                    if EXIFHelper.hasEXIFData(in: data) {
+                        print("✅ Live Photo图片包含EXIF数据")
+                    } else {
+                        print("⚠️ Live Photo图片不包含EXIF数据")
+                    }
+                }
                 continuation.resume(returning: data)
             }
         }
@@ -3419,14 +4589,24 @@ struct ContentView: View {
         item.livePhotoImageData = imageData
         item.livePhotoVideoURL = videoURL
         
-        if imageData != nil {
+        if let imageData = imageData {
             print("✅ Live Photo 图片提取成功")
+            // 验证EXIF
+            if EXIFHelper.hasEXIFData(in: imageData) {
+                EXIFHelper.printEXIFInfo(from: imageData)
+            }
         } else {
             print("⚠️ Live Photo 图片提取失败")
         }
         
-        if videoURL != nil {
+        if let videoURL = videoURL {
             print("✅ Live Photo 视频提取成功")
+            // 验证视频元数据
+            if VideoMetadataHelper.hasMetadata(in: videoURL) {
+                VideoMetadataHelper.printMetadata(from: videoURL)
+            } else {
+                print("⚠️ Live Photo 视频不包含元数据")
+            }
         } else {
             print("⚠️ Live Photo 视频提取失败")
         }
@@ -3589,7 +4769,7 @@ struct ContentView: View {
                             switch uploadItem.type {
                             case .image:
                                 if let data = uploadItem.data {
-                                    try await self.uploadSingleImage(data: data, fileName: uploadItem.fileName)
+                                    try await self.uploadSingleImage(data: data, fileName: uploadItem.fileName, asset: uploadItem.asset)
                                 } else {
                                     throw NSError(domain: "UploadError", code: -1,
                                                 userInfo: [NSLocalizedDescriptionKey: "图片数据为空"])
@@ -3597,7 +4777,7 @@ struct ContentView: View {
                                 
                             case .video:
                                 if let url = uploadItem.url {
-                                    try await self.uploadSingleVideo(url: url, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                    try await self.uploadSingleVideo(url: url, fileName: uploadItem.fileName, creationDate: uploadItem.creationDate, asset: uploadItem.asset) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
                                         Task { @MainActor in
                                             self.mediaItems[index].uploadProgress = progress
                                             self.mediaItems[index].uploadSpeed = speed
@@ -3615,7 +4795,8 @@ struct ContentView: View {
                             case .livePhoto:
                                 if let imageData = uploadItem.livePhotoImageData,
                                    let videoURL = uploadItem.livePhotoVideoURL {
-                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                    // Live Photo 的图片和视频都来自同一个 PHAsset
+                                    try await self.uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: uploadItem.fileName, imageAsset: uploadItem.asset, videoAsset: uploadItem.asset) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
                                         Task { @MainActor in
                                             self.mediaItems[index].uploadProgress = progress
                                             self.mediaItems[index].uploadSpeed = speed
@@ -3845,8 +5026,8 @@ struct ContentView: View {
     
     // MARK: - 上传相关方法
     
-    // 上传单个图片（返回结果）
-    private func uploadSingleImage(data: Data, fileName: String = "image.jpg") async throws {
+    // 上传单个图片（返回结果，支持元数据）
+    private func uploadSingleImage(data: Data, fileName: String = "image.jpg", asset: PHAsset? = nil) async throws {
         // 确保文件名不为空
         let actualFileName = fileName.isEmpty ? "image_\(UUID().uuidString.prefix(8)).jpg" : fileName
         
@@ -3854,11 +5035,31 @@ struct ContentView: View {
         print("   上传URL: \(serverURL.absoluteString)")
         print("   当前服务器配置: \(serverHost):\(serverPort)")
         
-        let boundary = UUID().uuidString
-        var request = URLRequest(url: serverURL)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 60  // 60秒超时
+        // 🔍 检查并打印EXIF信息
+        if EXIFHelper.hasEXIFData(in: data) {
+            print("   ✅ 图片包含EXIF数据，将保留元数据上传")
+            EXIFHelper.printEXIFInfo(from: data)
+        } else {
+            print("   ⚠️ 警告：图片不包含EXIF数据（可能已丢失拍摄时间等元数据）")
+        }
+        
+        // 🔑 提取完整的图片元数据
+        let completeMetadata = EXIFHelper.extractCompleteMetadata(from: data, asset: asset)
+        
+        // 序列化为JSON
+        var metadataJSON: Data?
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            metadataJSON = try encoder.encode(completeMetadata)
+            
+            if let jsonString = String(data: metadataJSON!, encoding: .utf8) {
+                print("📦 完整图片元数据JSON:")
+                print(jsonString)
+            }
+        } catch {
+            print("⚠️ 无法序列化元数据: \(error)")
+        }
         
         // 确定文件扩展名和 Content-Type
         let ext = (actualFileName as NSString).pathExtension.lowercased()
@@ -3889,20 +5090,33 @@ struct ContentView: View {
         
         print("   文件类型: \(ext), Content-Type: \(contentType)")
         
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(actualFileName)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(contentType)\r\n\r\n".data(using: .utf8)!)
-        body.append(data)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        let boundary = UUID().uuidString
         
-        print("   请求体大小: \(body.count) 字节")
+        // 🔑 使用自定义输入流（支持元数据）
+        let inputStream = ImageMultipartInputStream(
+            imageData: data,
+            boundary: boundary,
+            filename: actualFileName,
+            contentType: contentType,
+            metadata: metadataJSON
+        )
+        
+        var request = URLRequest(url: serverURL)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("\(inputStream.totalLength)", forHTTPHeaderField: "Content-Length")
+        request.timeoutInterval = 60  // 60秒超时
+        
+        // 使用流式上传
+        request.httpBodyStream = inputStream
+        
+        print("   请求体大小: \(inputStream.totalLength) 字节")
         print("   上传URL: \(serverURL)")
         print("   开始上传...")
         
         let (responseData, response): (Data, URLResponse)
         do {
-            (responseData, response) = try await URLSession.shared.upload(for: request, from: body)
+            (responseData, response) = try await URLSession.shared.data(for: request)
             print("   ✅ 上传完成，收到响应")
         } catch {
             print("   ❌ 上传失败: \(error.localizedDescription)")
@@ -3947,10 +5161,19 @@ struct ContentView: View {
     }
     
     // 上传单个视频（流式上传版本 - 避免内存溢出）
-    private func uploadSingleVideo(url: URL, fileName: String? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
+    private func uploadSingleVideo(url: URL, fileName: String? = nil, creationDate: Date? = nil, asset: PHAsset? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         // 检查文件是否存在
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw URLError(.fileDoesNotExist)
+        }
+        
+        // 🔍 检查并打印视频元数据
+        print("📤 准备上传视频: \(url.lastPathComponent)")
+        if VideoMetadataHelper.hasMetadata(in: url) {
+            print("   ✅ 视频包含元数据，将保留创建时间等信息")
+            VideoMetadataHelper.printMetadata(from: url)
+        } else {
+            print("   ⚠️ 警告：视频不包含元数据（可能已丢失创建时间等信息）")
         }
         
         // 使用传入的文件名，如果没有则使用 URL 的文件名
@@ -3971,12 +5194,31 @@ struct ContentView: View {
         
         let boundary = UUID().uuidString
         
+        // 🔑 提取完整的视频元数据
+        let completeMetadata = VideoMetadataHelper.extractCompleteMetadata(from: url, asset: asset)
+        
+        // 序列化为JSON
+        var metadataJSON: Data?
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            metadataJSON = try encoder.encode(completeMetadata)
+            
+            if let jsonString = String(data: metadataJSON!, encoding: .utf8) {
+                print("📦 完整元数据JSON:")
+                print(jsonString)
+            }
+        } catch {
+            print("⚠️ 无法序列化元数据: \(error)")
+        }
+        
         // 创建流式输入流（只在需要时读取文件数据，不会一次性加载整个文件）
         let inputStream = MultipartFormInputStream(
             fileURL: url,
             boundary: boundary,
             filename: filename,
-            contentType: contentType
+            contentType: contentType,
+            metadata: metadataJSON  // 🔑 传递元数据JSON
         )
         
         var request = URLRequest(url: videoUploadURL)
@@ -3985,6 +5227,18 @@ struct ContentView: View {
         
         // 设置请求体长度
         request.setValue("\(inputStream.totalLength)", forHTTPHeaderField: "Content-Length")
+        
+        // 🔑 关键：传递原始创建时间（避免使用临时文件的创建时间）
+        if let creationDate = creationDate {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let creationDateString = formatter.string(from: creationDate)
+            request.setValue(creationDateString, forHTTPHeaderField: "X-Original-Creation-Date")
+            print("   📅 原始创建时间: \(creationDateString)")
+            print("   ⚠️ 注意：临时文件的创建时间可能不同，请使用此Header中的时间")
+        } else {
+            print("   ⚠️ 警告：没有原始创建时间信息")
+        }
         
         // 使用流式上传
         request.httpBodyStream = inputStream
@@ -4043,7 +5297,7 @@ struct ContentView: View {
     }
     
     // 上传单个 Live Photo（图片 + 视频）- 流式上传版本
-    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
+    private func uploadSingleLivePhoto(imageData: Data, videoURL: URL, fileName: String = "livephoto", imageAsset: PHAsset? = nil, videoAsset: PHAsset? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         // 检查视频文件是否存在
         guard FileManager.default.fileExists(atPath: videoURL.path) else {
             throw URLError(.fileDoesNotExist)
@@ -4051,7 +5305,45 @@ struct ContentView: View {
         
         // 获取视频文件大小（用于日志）
         let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
-        print("📤 上传 Live Photo（流式）: 图片=\(imageData.count)字节, 视频=\(videoSize)字节, 文件名: \(fileName)")
+        print("📤 上传 Live Photo（流式+完整元数据）: 图片=\(imageData.count)字节, 视频=\(videoSize)字节, 文件名: \(fileName)")
+        
+        // 🔍 验证图片EXIF数据
+        if EXIFHelper.hasEXIFData(in: imageData) {
+            print("   ✅ Live Photo图片包含EXIF数据")
+        } else {
+            print("   ⚠️ Live Photo图片不包含EXIF数据")
+        }
+        
+        // 🔍 验证视频元数据
+        if VideoMetadataHelper.hasMetadata(in: videoURL) {
+            print("   ✅ Live Photo视频包含元数据")
+        } else {
+            print("   ⚠️ Live Photo视频不包含元数据")
+        }
+        
+        // 📊 提取完整元数据
+        let imageMetadata = EXIFHelper.extractCompleteMetadata(from: imageData, asset: imageAsset)
+        let videoMetadata = VideoMetadataHelper.extractCompleteMetadata(from: videoURL, asset: videoAsset)
+        
+        let livePhotoMetadata = LivePhotoCompleteMetadata(
+            imageMetadata: imageMetadata,
+            videoMetadata: videoMetadata
+        )
+        
+        // 将元数据序列化为JSON
+        var metadataData: Data?
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            metadataData = try encoder.encode(livePhotoMetadata)
+            
+            if let jsonString = String(data: metadataData!, encoding: .utf8) {
+                print("   📊 Live Photo完整元数据（JSON预览）:")
+                print(jsonString.prefix(500))
+            }
+        } catch {
+            print("   ⚠️ 元数据序列化失败: \(error)")
+        }
         
         // 生成图片和视频的文件名
         let baseFileName = (fileName as NSString).deletingPathExtension
@@ -4060,13 +5352,14 @@ struct ContentView: View {
         
         let boundary = UUID().uuidString
         
-        // 创建流式输入流（图片用Data，视频用流式读取）
+        // 创建流式输入流（图片用Data，视频用流式读取，元数据用JSON）
         let inputStream = LivePhotoMultipartInputStream(
             imageData: imageData,
             videoURL: videoURL,
             boundary: boundary,
             imageFileName: imageFileName,
-            videoFileName: videoFileName
+            videoFileName: videoFileName,
+            metadata: metadataData
         )
         
         var request = URLRequest(url: livePhotoUploadURL)
@@ -4218,7 +5511,7 @@ struct ContentView: View {
         // 获取视频文件大小
         let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
         
-        print("📤 准备上传完整Live Photo（流式）")
+        print("📤 准备上传完整Live Photo（流式+完整元数据）")
         print("   图片大小: \(imageData.count) 字节")
         print("   视频大小: \(videoSize) 字节")
         
@@ -4226,8 +5519,9 @@ struct ContentView: View {
         uploadProgress = 0
         
         do {
-            // 使用流式上传（避免内存溢出）
-            try await uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: "livephoto") { progress, speed, uploaded, total, estimatedTime, elapsed in
+            // 使用流式上传（避免内存溢出，传递完整元数据）
+            // Live Photo 的图片和视频都来自同一个 PHAsset
+            try await uploadSingleLivePhoto(imageData: imageData, videoURL: videoURL, fileName: "livephoto", imageAsset: selectedAsset, videoAsset: selectedAsset) { progress, speed, uploaded, total, estimatedTime, elapsed in
                 Task { @MainActor in
                     self.uploadProgress = progress
                     
