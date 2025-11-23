@@ -52,6 +52,9 @@ class ServerDiscoveryManager: ObservableObject {
     @Published var discoveredServers: [ServerInfo] = []
     @Published var isScanning: Bool = false
     @Published var scanProgress: String = ""
+    @Published var scanCompleted: Bool = false
+    @Published var scannedIPCount: Int = 0
+    @Published var totalIPCount: Int = 0
     
     private let portRange = 49153...49155  // 端口范围（3个端口：49153, 49154, 49155）
     private var scanTask: Task<Void, Never>?
@@ -401,6 +404,9 @@ class ServerDiscoveryManager: ObservableObject {
         discoveredServers = []
         isScanning = false
         scanProgress = ""
+        scanCompleted = false
+        scannedIPCount = 0
+        totalIPCount = 0
         
         // 短暂延迟，确保之前的任务完全取消
         Task {
@@ -433,6 +439,7 @@ class ServerDiscoveryManager: ObservableObject {
                 await MainActor.run {
                     isScanning = false                   // ← 主线程执行：停止扫描状态
                     scanProgress = "无法获取本地网络信息"  // ← 主线程执行：显示错误信息
+                    scanCompleted = true
                 }
                 return
             }
@@ -467,6 +474,11 @@ class ServerDiscoveryManager: ObservableObject {
             
             let scanModeText = mode == .quick ? "附近地址" : "整个子网"
             
+            
+            // 设置总扫描数用于进度显示
+            await MainActor.run {
+                self.totalIPCount = totalScans
+            }
             print("📊 扫描参数:")
             print("   IP数量: \(ipsToScan.count)")
             print("   端口数量: \(portRange.count)")
@@ -528,6 +540,7 @@ class ServerDiscoveryManager: ObservableObject {
                             // ========== 切换到主线程，更新扫描计数和进度 ==========
                             await MainActor.run {
                                 scannedCount += 1  // ← 主线程执行：增加扫描计数（修改共享状态）
+                                self.scannedIPCount = scannedCount  // 同步更新Published属性
                                 if mode == .quick || scannedCount % 50 == 0 {
                                     self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"  // ← 主线程执行：更新进度显示
                                 }
@@ -570,6 +583,7 @@ class ServerDiscoveryManager: ObservableObject {
             // ========== 步骤N（最后）: 扫描完成，切换到主线程更新最终状态 ==========
             await MainActor.run {
                 isScanning = false  // ← 主线程执行：停止扫描状态
+                scanCompleted = true
                 if discoveredServers.isEmpty {
                     scanProgress = "未发现可用服务器"  // ← 主线程执行：显示未发现服务器
                     print("❌ 扫描完成：未发现服务器")
@@ -2370,7 +2384,6 @@ struct ContentView: View {
     // 批量上传相关状态
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var mediaItems: [MediaItem] = []
-    @State private var isBatchMode: Bool = false
     @State private var isUploading: Bool = false
     @State private var showCustomPicker: Bool = false
     @State private var uploadedCount: Int = 0
@@ -2455,7 +2468,7 @@ struct ContentView: View {
                         .font(.headline)
                     
                     if let server = selectedServer {
-                        Text(server.computerName)
+                        Text(server.userName)
                             .font(.subheadline)
                             .foregroundColor(.green)
                     } else if isServerConfigured {
@@ -2496,35 +2509,7 @@ struct ContentView: View {
             .cornerRadius(10)
             .padding(.horizontal)
             
-            Divider()
-            
-            // 模式切换
-            Picker("上传模式", selection: $isBatchMode) {
-                Text("单个上传").tag(false)
-                Text("批量上传").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .padding()
-            .onChange(of: isBatchMode) {
-                // 切换模式时清空状态
-                if isBatchMode {
-                    resetPhotoStates()
-                } else {
-                    cleanupBatchTempFiles()
-                    mediaItems.removeAll()
-                    selectedPhotoItems.removeAll()
-                    // 🔥 清空缓存
-                    ThumbnailCache.shared.clearCache()
-                }
-            }
-            
-            if isBatchMode {
-                // 批量上传模式
-                batchUploadView
-            } else {
-                // 单个上传模式
-                singleUploadView
-            }
+            batchUploadView
         }
         .padding()
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -2758,12 +2743,12 @@ struct ContentView: View {
                             matching: .any(of: [.images, .livePhotos, .videos]), photoLibrary: .shared()) {
                     HStack {
                         Image(systemName: "photo.on.rectangle.angled")
-                        Text("选择文件")
+                        Text("选择照片")
                     }
                     .font(.headline)
-                    .foregroundColor(.blue)
+                    .foregroundColor(.white)
                     .padding()
-                    .background(Color.blue.opacity(0.1))
+                    .background(Color.blue)
                     .cornerRadius(10)
                 }
                 .onChange(of: selectedPhotoItems) {
@@ -2785,12 +2770,12 @@ struct ContentView: View {
                 }) {
                     HStack {
                         Image(systemName: "checkmark.circle.fill")
-                        Text("自定义选择")
+                        Text("全选照片")
                     }
                     .font(.headline)
                     .foregroundColor(.white)
                     .padding()
-                    .background(Color.green)
+                    .background(Color.blue)
                     .cornerRadius(10)
                 }
             }
@@ -5653,156 +5638,212 @@ struct ServerSelectionView: View {
     @State private var manualPort: String = "49153"
     @State private var testResult: String = ""
     @State private var isTesting: Bool = false
+    @State private var showConfirmButton: Bool = false
     
     var body: some View {
         NavigationView {
-            VStack {
-                // 扫描状态
-                if serverDiscovery.isScanning {
-                    VStack(spacing: 15) {
-                        ProgressView()
-                            .scaleEffect(1.5)
-                        Text(serverDiscovery.scanProgress)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding()
-                } else {
-                    VStack(spacing: 12) {
-                        // 扫描模式选择
-                        Picker("扫描模式", selection: $scanMode) {
-                            Text("快速扫描（附近）").tag(ServerDiscoveryManager.ScanMode.quick)
-                            Text("完整扫描（子网）").tag(ServerDiscoveryManager.ScanMode.full)
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-                        
-                        // 扫描按钮
-                        Button(action: {
-                            serverDiscovery.startScanning(mode: scanMode, currentServerHost: serverHost)
-                        }) {
-                            HStack {
-                                Image(systemName: "arrow.clockwise")
-                                Text(scanMode == .quick ? "扫描附近地址" : "扫描整个子网")
+            ScrollView {
+                VStack(spacing: 20) {
+                    // 扫描控制区域
+                    if !serverDiscovery.isScanning {
+                        VStack(spacing: 16) {
+                            // 扫描模式选择
+                            Picker("扫描模式", selection: $scanMode) {
+                                Text("快速扫描（附近）").tag(ServerDiscoveryManager.ScanMode.quick)
+                                Text("完整扫描（子网）").tag(ServerDiscoveryManager.ScanMode.full)
                             }
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .padding()
-                            .frame(maxWidth: .infinity)
-                            .background(Color.blue)
-                            .cornerRadius(10)
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 24)
+                            
+                            // 扫描按钮
+                            Button(action: {
+                                hideKeyboard()
+                                serverDiscovery.startScanning(mode: scanMode, currentServerHost: serverHost)
+                            }) {
+                                HStack {
+                                    Image(systemName: "arrow.clockwise")
+                                    Text(scanMode == .quick ? "扫描附近地址" : "扫描整个子网")
+                                }
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding()
+                                .frame(maxWidth: .infinity)
+                                .background(Color.blue)
+                                .cornerRadius(12)
+                            }
+                            .padding(.horizontal, 24)
+                            
+                            // 提示信息
+                            Text(scanMode == .quick ? "扫描iPhone IP附近±50个地址（推荐）" : "根据子网掩码扫描整个子网内的所有设备")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 24)
                         }
-                        .padding(.horizontal)
-                        
-                        // 提示信息
-                        Text(scanMode == .quick ? "扫描iPhone IP附近±50个地址（推荐）" : "根据子网掩码扫描整个子网内的所有设备")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical)
-                    
-                    if !serverDiscovery.scanProgress.isEmpty {
-                        Text(serverDiscovery.scanProgress)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal)
+                        .padding(.top, 16)
                     }
                     
-                    // 手动输入按钮
-                    Button(action: {
-                        showManualInput = true
-                    }) {
-                        HStack {
-                            Image(systemName: "keyboard")
-                            Text("手动输入服务器")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.blue)
-                        .padding(.vertical, 8)
-                    }
-                    
-                    // 测试连接按钮
-                    Button(action: {
-                        testConnection()
-                    }) {
-                        HStack {
-                            if isTesting {
-                                ProgressView()
-                                    .scaleEffect(0.8)
+                    // 扫描进度或服务器列表
+                    if serverDiscovery.isScanning {
+                        // 扫描进行中
+                        VStack(spacing: 20) {
+                            if serverDiscovery.discoveredServers.isEmpty {
+                                // 还没有发现服务器，显示大的进度条
+                                CircularProgressView(
+                                    progress: Double(serverDiscovery.scannedIPCount) / max(Double(serverDiscovery.totalIPCount), 1.0),
+                                    scannedCount: serverDiscovery.scannedIPCount,
+                                    totalCount: serverDiscovery.totalIPCount
+                                )
+                                .padding(.top, 40)
+                                
+                                Text(serverDiscovery.scanProgress)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
                             } else {
-                                Image(systemName: "link")
-                            }
-                            Text(isTesting ? "测试中..." : "测试连接")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.orange)
-                        .padding(.vertical, 8)
-                    }
-                    .disabled(isTesting)
-                    
-                    if !testResult.isEmpty {
-                        Text(testResult)
-                            .font(.caption)
-                            .foregroundColor(testResult.contains("成功") ? .green : .red)
-                            .padding(.horizontal)
-                    }
-                }
-                
-                Divider()
-                
-                // 服务器列表
-                if serverDiscovery.discoveredServers.isEmpty {
-                    VStack(spacing: 20) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 60))
-                            .foregroundColor(.gray)
-                        Text("未发现服务器")
-                            .font(.headline)
-                            .foregroundColor(.secondary)
-                        Text("点击上方按钮开始扫描")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxHeight: .infinity)
-                } else {
-                    List(serverDiscovery.discoveredServers) { server in
-                        Button(action: {
-                            selectServer(server)
-                        }) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Image(systemName: "desktopcomputer")
-                                            .foregroundColor(.blue)
-                                        Text(server.computerName)
+                                // 已发现服务器，显示标题和小进度条
+                                VStack(spacing: 12) {
+                                    HStack(spacing: 12) {
+                                        Text("已发现 \(serverDiscovery.discoveredServers.count) 个服务器")
                                             .font(.headline)
+                                        ProgressView()
+                                            .scaleEffect(0.8)
                                     }
                                     
-                                    Text("\(server.ipAddress):\(server.port)")
-                                        .font(.subheadline)
+                                    Text("继续扫描中...")
+                                        .font(.caption)
                                         .foregroundColor(.secondary)
                                     
-                                    HStack {
-                                        Text(server.osName)
-                                        Text("•")
-                                        Text(server.userName)
-                                    }
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    // 小的进度条
+                                    CircularProgressView(
+                                        progress: Double(serverDiscovery.scannedIPCount) / max(Double(serverDiscovery.totalIPCount), 1.0),
+                                        scannedCount: serverDiscovery.scannedIPCount,
+                                        totalCount: serverDiscovery.totalIPCount
+                                    )
+                                    .scaleEffect(0.6)
+                                    .frame(height: 100)
+                                }
+                                .padding(.bottom, 10)
+                                
+                                // 服务器网格
+                                serverGridView
+                            }
+                        }
+                    } else if !serverDiscovery.discoveredServers.isEmpty {
+                        // 扫描完成且有服务器
+                        VStack(spacing: 16) {
+                            Text("发现 \(serverDiscovery.discoveredServers.count) 个服务器")
+                                .font(.headline)
+                                .padding(.top, 8)
+                            
+                            serverGridView
+                        }
+                    } else if serverDiscovery.scanCompleted {
+                        // 扫描完成但未发现服务器
+                        VStack(spacing: 24) {
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 60))
+                                .foregroundColor(.gray)
+                            Text("未发现可用服务器")
+                                .font(.headline)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.top, 60)
+                    }
+                    
+                    // 手动输入区域（只在扫描完成且未发现服务器时显示）
+                    if serverDiscovery.scanCompleted && serverDiscovery.discoveredServers.isEmpty {
+                        Divider()
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 8)
+                        
+                        VStack(spacing: 16) {
+                            Text("手动输入服务器")
+                                .font(.headline)
+                            
+                            // IP和端口输入
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("IP地址")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    TextField("192.168.1.100", text: $manualIP)
+                                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                                        .keyboardType(.decimalPad)
                                 }
                                 
-                                Spacer()
-                                
-                                if selectedServer?.id == server.id && selectedServer?.port == server.port {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundColor(.green)
-                                        .font(.title2)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("端口")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    TextField("49153", text: $manualPort)
+                                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                                        .keyboardType(.numberPad)
+                                        .frame(width: 80)
                                 }
                             }
-                            .padding(.vertical, 5)
+                            .toolbar {
+                                ToolbarItemGroup(placement: .keyboard) {
+                                    Spacer()
+                                    Button("完成") {
+                                        hideKeyboard()
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                            
+                            // 测试连接按钮
+                            Button(action: {
+                                hideKeyboard()
+                                testConnection()
+                            }) {
+                                HStack {
+                                    if isTesting {
+                                        ProgressView()
+                                            .scaleEffect(0.8)
+                                    } else {
+                                        Image(systemName: "link")
+                                    }
+                                    Text(isTesting ? "测试中..." : "测试连接")
+                                }
+                                .font(.subheadline)
+                                .foregroundColor(.white)
+                                .padding(.vertical, 12)
+                                .padding(.horizontal, 24)
+                                .background(isTesting ? Color.gray : Color.orange)
+                                .cornerRadius(10)
+                            }
+                            .disabled(isTesting)
+                            
+                            // 测试结果
+                            if !testResult.isEmpty {
+                                Text(testResult)
+                                    .font(.subheadline)
+                                    .foregroundColor(testResult.contains("成功") ? .green : .red)
+                                    .padding(.horizontal, 24)
+                            }
+                            
+                            // 确认按钮（测试成功后显示）
+                            if showConfirmButton {
+                                Button(action: {
+                                    confirmAndClose()
+                                }) {
+                                    HStack {
+                                        Image(systemName: "checkmark.circle.fill")
+                                        Text("使用该服务器")
+                                    }
+                                    .font(.headline)
+                                    .foregroundColor(.white)
+                                    .padding()
+                                    .frame(maxWidth: .infinity)
+                                    .background(Color.green)
+                                    .cornerRadius(12)
+                                }
+                                .padding(.horizontal, 24)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 16)
                     }
+                    
+                    Spacer(minLength: 40)
                 }
             }
             .navigationTitle("选择服务器")
@@ -5823,122 +5864,133 @@ struct ServerSelectionView: View {
                     }
                 }
             }
-            .alert("手动输入服务器", isPresented: $showManualInput) {
-                TextField("IP地址", text: $manualIP)
-                    .keyboardType(.decimalPad)
-                TextField("端口", text: $manualPort)
-                    .keyboardType(.numberPad)
-                Button("取消", role: .cancel) {
-                    manualIP = ""
-                    manualPort = "49153"
-                }
-                Button("连接") {
-                    connectToManualServer()
-                }
-            } message: {
-                Text("请输入服务器的IP地址和端口号")
-            }
             .onAppear {
-                // 触发本地网络权限请求
                 serverDiscovery.triggerLocalNetworkPermission()
             }
         }
     }
     
+    // 服务器网格视图
+    private var serverGridView: some View {
+        LazyVGrid(
+            columns: [
+                GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 20)
+            ],
+            spacing: 20
+        ) {
+            ForEach(serverDiscovery.discoveredServers) { server in
+                AirDropServerCard(
+                    server: server,
+                    isSelected: selectedServer?.id == server.id && selectedServer?.port == server.port,
+                    action: {
+                        selectServer(server)
+                    }
+                )
+            }
+        }
+        .padding(.horizontal, 24)
+    }
+    
+    // 选择服务器（支持反选和自动关闭）
     private func selectServer(_ server: ServerInfo) {
-        selectedServer = server
-        serverHost = server.ipAddress
-        serverPort = server.port
-        
         // 震动反馈
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
         
-        print("✅ 已选择服务器: \(server.displayName)")
+        // 如果点击已选中的服务器，则取消选中
+        if selectedServer?.id == server.id && selectedServer?.port == server.port {
+            selectedServer = nil
+            serverHost = ""
+            serverPort = "49153"
+            print("❌ 已取消选择服务器")
+        } else {
+            // 选中新服务器
+            selectedServer = server
+            serverHost = server.ipAddress
+            serverPort = server.port
+            print("✅ 已选择服务器: \(server.displayName) (用户: \(server.userName))")
+            
+            // 如果扫描还在进行，停止扫描
+            if serverDiscovery.isScanning {
+                serverDiscovery.stopScanning()
+                print("⏸️ 已自动停止扫描")
+            }
+            
+            // 自动关闭页面
+            isPresented = false
+            print("🚪 自动关闭服务器选择页面")
+        }
     }
     
+    // 测试连接
     private func testConnection() {
+        guard !manualIP.isEmpty, !manualPort.isEmpty else {
+            testResult = "❌ 请输入IP和端口"
+            return
+        }
+        
+        guard let _ = Int(manualPort) else {
+            testResult = "❌ 端口格式无效"
+            return
+        }
+        
         isTesting = true
         testResult = ""
+        showConfirmButton = false
+        
+        // 更新serverHost和serverPort以便测试
+        serverHost = manualIP
+        serverPort = manualPort
         
         Task {
-            // 使用当前配置的服务器地址进行测试
-            let testIP = serverHost
-            guard let testPort = Int(serverPort) else {
+            print("🔗 开始测试连接: \(manualIP):\(manualPort)")
+            
+            guard let portInt = Int(manualPort) else {
                 await MainActor.run {
-                    testResult = "❌ 端口配置无效"
+                    testResult = "❌ 端口格式无效"
                     isTesting = false
                 }
                 return
             }
             
-            print("🔗 开始测试连接: \(testIP):\(testPort)")
-            print("   当前配置: serverHost=\(serverHost), serverPort=\(serverPort)")
-            
-            if let serverInfo = await serverDiscovery.checkServer(ip: testIP, port: testPort) {
+            if let serverInfo = await serverDiscovery.checkServer(ip: manualIP, port: portInt) {
                 await MainActor.run {
-                    testResult = "✅ 连接成功！服务器: \(serverInfo.computerName)"
+                    testResult = "✅ 连接成功！\n服务器: \(manualIP):\(manualPort)\n用户: \(serverInfo.userName)"
                     isTesting = false
-                    print("✅ 测试成功: \(serverInfo.computerName)")
+                    showConfirmButton = true
+                    
+                    // 保存服务器信息
+                    var manualServerInfo = serverInfo
+                    manualServerInfo.port = manualPort
+                    selectedServer = manualServerInfo
+                    
+                    print("✅ 测试成功，显示确认按钮")
                 }
             } else {
                 await MainActor.run {
-                    testResult = "❌ 无法连接到 \(testIP):\(testPort)\n请检查服务器是否运行"
+                    testResult = "❌ 无法连接到 \(manualIP):\(manualPort)\n请检查IP、端口和网络连接"
                     isTesting = false
-                    print("❌ 测试失败: 无法连接到服务器")
+                    showConfirmButton = false
+                    print("❌ 测试失败")
                 }
             }
         }
     }
     
-    private func connectToManualServer() {
-        guard !manualIP.isEmpty, !manualPort.isEmpty else {
-            print("❌ IP或端口为空")
-            return
-        }
-        
-        print("🔧 尝试手动连接: IP=\(manualIP), Port=\(manualPort)")
-        
-        // 验证端口号
-        guard let portNumber = Int(manualPort), portNumber > 0, portNumber <= 65535 else {
-            print("❌ 无效的端口号: \(manualPort)")
-            return
-        }
-        
-        // 直接设置服务器配置
-        serverHost = manualIP
-        serverPort = manualPort
-        
-        print("✅ 服务器配置已更新: serverHost=\(serverHost), serverPort=\(serverPort)")
-        print("📡 上传URL将使用: http://\(serverHost):\(serverPort)/image/upload")
-        
-        // 创建一个临时的ServerInfo对象用于显示
-        var manualServerInfo = ServerInfo(
-            hostName: "手动配置",
-            userHome: "",
-            osVersion: "",
-            computerName: "手动配置的服务器",
-            success: true,
-            osArch: "",
-            ipAddress: manualIP,
-            osName: "",
-            userName: "",
-            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-        )
-        manualServerInfo.port = manualPort
-        selectedServer = manualServerInfo
-        
-        // 震动反馈
+    // 确认并关闭
+    private func confirmAndClose() {
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
         
-        print("✅ 已选择手动配置的服务器: \(manualIP):\(manualPort)")
+        print("✅ 确认使用服务器: \(manualIP):\(manualPort)")
+        print("📡 最终配置: serverHost=\(serverHost), serverPort=\(serverPort)")
         
-        // 清空输入
-        manualIP = ""
-        manualPort = "49153"
+        // 关闭页面
+        isPresented = false
     }
 }
+
+
 
 #Preview {
     ContentView()
@@ -6481,3 +6533,106 @@ struct MediaGridCell: View {
     }
 }
 
+
+// MARK: - 环形进度条组件
+struct CircularProgressView: View {
+    let progress: Double
+    let scannedCount: Int
+    let totalCount: Int
+    
+    var body: some View {
+        ZStack {
+            // 背景圆环
+            Circle()
+                .stroke(Color.gray.opacity(0.2), lineWidth: 8)
+                .frame(width: 120, height: 120)
+            
+            // 进度圆环
+            Circle()
+                .trim(from: 0, to: progress)
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.blue, Color.cyan],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    style: StrokeStyle(lineWidth: 8, lineCap: .round)
+                )
+                .frame(width: 120, height: 120)
+                .rotationEffect(.degrees(-90))
+                .animation(.easeInOut(duration: 0.3), value: progress)
+            
+            // 中心文本
+            VStack(spacing: 4) {
+                Text("\(Int(progress * 100))%")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                Text("\(scannedCount) / \(totalCount)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+// MARK: - AirDrop样式服务器卡片
+struct AirDropServerCard: View {
+    let server: ServerInfo
+    let isSelected: Bool
+    let action: () -> Void
+    
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 12) {
+                // 用户图标
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: isSelected ? [Color.blue, Color.cyan] : [Color.gray.opacity(0.3), Color.gray.opacity(0.1)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 70, height: 70)
+                    
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "person.circle.fill")
+                        .font(.system(size: 35))
+                        .foregroundColor(isSelected ? .white : .gray)
+                }
+                .overlay(
+                    Circle()
+                        .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 3)
+                )
+                
+                // 用户名
+                Text(server.userName)
+                    .font(.subheadline)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .foregroundColor(isSelected ? .blue : .primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(height: 44)
+            }
+            .frame(width: 140, height: 180)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(.systemBackground))
+                    .shadow(color: isSelected ? Color.blue.opacity(0.3) : Color.black.opacity(0.1), radius: isSelected ? 8 : 4, x: 0, y: 2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
+            )
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+}
+
+
+// MARK: - View扩展（用于关闭键盘）
+extension View {
+    func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
