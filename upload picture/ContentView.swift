@@ -395,7 +395,7 @@ class ServerDiscoveryManager: ObservableObject {
     }
     
     // 开始扫描局域网内的服务器
-    func startScanning(mode: ScanMode = .quick, currentServerHost: String = "") {
+    func startScanning(mode: ScanMode = .full, currentServerHost: String = "") {
         // 取消之前的扫描任务
         scanTask?.cancel()
         scanTask = nil
@@ -5632,7 +5632,7 @@ struct ServerSelectionView: View {
     @Binding var serverHost: String
     @Binding var serverPort: String
     @Binding var isPresented: Bool
-    @State private var scanMode: ServerDiscoveryManager.ScanMode = .quick
+
     @State private var showManualInput: Bool = false
     @State private var manualIP: String = ""
     @State private var manualPort: String = "49153"
@@ -5647,22 +5647,14 @@ struct ServerSelectionView: View {
                     // 扫描控制区域
                     if !serverDiscovery.isScanning {
                         VStack(spacing: 16) {
-                            // 扫描模式选择
-                            Picker("扫描模式", selection: $scanMode) {
-                                Text("快速扫描（附近）").tag(ServerDiscoveryManager.ScanMode.quick)
-                                Text("完整扫描（子网）").tag(ServerDiscoveryManager.ScanMode.full)
-                            }
-                            .pickerStyle(.segmented)
-                            .padding(.horizontal, 24)
-                            
                             // 扫描按钮
                             Button(action: {
                                 hideKeyboard()
-                                serverDiscovery.startScanning(mode: scanMode, currentServerHost: serverHost)
+                                serverDiscovery.startScanning(mode: .full, currentServerHost: serverHost)
                             }) {
                                 HStack {
                                     Image(systemName: "arrow.clockwise")
-                                    Text(scanMode == .quick ? "扫描附近地址" : "扫描整个子网")
+                                    Text("扫描整个子网")
                                 }
                                 .font(.headline)
                                 .foregroundColor(.white)
@@ -5674,7 +5666,7 @@ struct ServerSelectionView: View {
                             .padding(.horizontal, 24)
                             
                             // 提示信息
-                            Text(scanMode == .quick ? "扫描iPhone IP附近±50个地址（推荐）" : "根据子网掩码扫描整个子网内的所有设备")
+                            Text("根据子网掩码扫描整个子网内的所有设备")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .padding(.horizontal, 24)
