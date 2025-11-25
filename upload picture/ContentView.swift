@@ -540,7 +540,11 @@ class ServerDiscoveryManager: ObservableObject {
                             // ========== 切换到主线程，更新扫描计数和进度 ==========
                             await MainActor.run {
                                 scannedCount += 1  // ← 主线程执行：增加扫描计数（修改共享状态）
-                                self.scannedIPCount = scannedCount  // 同步更新Published属性
+                                // 降低UI更新频率：每10个IP更新一次，减少抖动
+                                // 特殊处理：第一次、每10个、或完成时更新
+                                if scannedCount == 1 || scannedCount % 10 == 0 || scannedCount == totalScans {
+                                    self.scannedIPCount = scannedCount  // 同步更新Published属性
+                                }
                                 if mode == .quick || scannedCount % 50 == 0 {
                                     self.scanProgress = "扫描端口 \(port)... \(scannedCount)/\(totalScans)"  // ← 主线程执行：更新进度显示
                                 }
@@ -601,6 +605,7 @@ class ServerDiscoveryManager: ObservableObject {
     func stopScanning() {
         scanTask?.cancel()
         isScanning = false
+        scanCompleted = false  // 手动停止不算"完成"，避免显示手动输入区域
         scanProgress = "扫描已停止"
     }
     
@@ -5852,11 +5857,17 @@ struct ServerSelectionView: View {
                 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("关闭") {
+                        // 关闭页面前先停止扫描
+                        if serverDiscovery.isScanning {
+                            serverDiscovery.stopScanning()
+                        }
                         isPresented = false
                     }
                 }
             }
             .onAppear {
+                // 重置扫描状态，避免显示上次扫描的结果
+                serverDiscovery.scanCompleted = false
                 serverDiscovery.triggerLocalNetworkPermission()
             }
         }
@@ -5977,7 +5988,10 @@ struct ServerSelectionView: View {
         print("✅ 确认使用服务器: \(manualIP):\(manualPort)")
         print("📡 最终配置: serverHost=\(serverHost), serverPort=\(serverPort)")
         
-        // 关闭页面
+        // 关闭页面前先停止扫描
+        if serverDiscovery.isScanning {
+            serverDiscovery.stopScanning()
+        }
         isPresented = false
     }
 }
@@ -6534,36 +6548,35 @@ struct CircularProgressView: View {
     
     var body: some View {
         ZStack {
-            // 背景圆环
+            // 背景圆环（完整的圆）
             Circle()
-                .stroke(Color.gray.opacity(0.2), lineWidth: 8)
-                .frame(width: 120, height: 120)
+                .stroke(
+                    Color.gray.opacity(0.2),
+                    style: StrokeStyle(lineWidth: 10, lineCap: .butt)
+                )
             
             // 进度圆环
             Circle()
                 .trim(from: 0, to: progress)
                 .stroke(
-                    LinearGradient(
-                        colors: [Color.blue, Color.cyan],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    style: StrokeStyle(lineWidth: 8, lineCap: .round)
+                    Color.blue,
+                    style: StrokeStyle(lineWidth: 10, lineCap: .butt)
                 )
-                .frame(width: 120, height: 120)
                 .rotationEffect(.degrees(-90))
-                .animation(.easeInOut(duration: 0.3), value: progress)
             
             // 中心文本
             VStack(spacing: 4) {
                 Text("\(Int(progress * 100))%")
                     .font(.title2)
                     .fontWeight(.bold)
+                    .monospacedDigit()
                 Text("\(scannedCount) / \(totalCount)")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .monospacedDigit()
             }
         }
+        .frame(width: 120, height: 120)
     }
 }
 
