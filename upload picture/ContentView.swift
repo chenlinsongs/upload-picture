@@ -2421,6 +2421,9 @@ struct ContentView: View {
     @StateObject private var serverDiscovery = ServerDiscoveryManager()
     @State private var selectedServer: ServerInfo?
     @State private var showServerSelection: Bool = false
+    @State private var shouldStartUpload: Bool = false
+    @State private var showToast: Bool = false
+    @State private var toastMessage: String = ""
     
     // 服务器配置 - 可手动指定或通过服务器发现自动获取
     @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
@@ -2466,54 +2469,6 @@ struct ContentView: View {
     
     var body: some View {
         VStack {
-            // 服务器选择区域
-            VStack(spacing: 10) {
-                HStack {
-                    Text("📡 服务器:")
-                        .font(.headline)
-                    
-                    if let server = selectedServer {
-                        Text(server.userName)
-                            .font(.subheadline)
-                            .foregroundColor(.green)
-                    } else if isServerConfigured {
-                        Text("手动配置")
-                            .font(.subheadline)
-                            .foregroundColor(.orange)
-                    } else {
-                        Text("未配置")
-                            .font(.subheadline)
-                            .foregroundColor(.red)
-                    }
-                    
-                    Spacer()
-                    
-                    Button(action: {
-                        showServerSelection = true
-                    }) {
-                        HStack {
-                            Image(systemName: "server.rack")
-                            Text("选择服务器")
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.blue)
-                        .foregroundColor(.white)
-                        .cornerRadius(8)
-                    }
-                }
-                
-                if isServerConfigured {
-                    Text("\(serverHost):\(serverPort)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .padding()
-            .background(Color.gray.opacity(0.1))
-            .cornerRadius(10)
-            .padding(.horizontal)
-            
             batchUploadView
         }
         .padding()
@@ -2527,9 +2482,55 @@ struct ContentView: View {
                 selectedServer: $selectedServer,
                 serverHost: $serverHost,
                 serverPort: $serverPort,
-                isPresented: $showServerSelection
+                isPresented: $showServerSelection,
+                shouldStartUpload: $shouldStartUpload,
+                showToast: $showToast,
+                toastMessage: $toastMessage
             )
         }
+        .onChange(of: shouldStartUpload) { newValue in
+            if newValue {
+                // 服务器选择完成，开始上传
+                shouldStartUpload = false  // 重置标志
+                Task {
+                    await batchUpload()
+                }
+            }
+        }
+        .overlay(
+            // Toast 提示
+            VStack {
+                if showToast {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.title2)
+                            Text(toastMessage)
+                                .font(.body)
+                                .fontWeight(.medium)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .background(Color.green.opacity(0.9))
+                        .cornerRadius(12)
+                        .shadow(radius: 10)
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .onAppear {
+                        // 2秒后自动隐藏
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            withAnimation {
+                                showToast = false
+                            }
+                        }
+                    }
+                    .padding(.top, 50)
+                }
+                Spacer()
+            }
+            .animation(.spring(), value: showToast)
+        )
     }
     
     // MARK: - 单个上传视图
@@ -3131,9 +3132,8 @@ struct ContentView: View {
                         }
                         
                         Button(action: {
-                            Task {
-                                await batchUpload()
-                            }
+                            // 始终弹出服务器选择页面，让用户选择重新扫描或使用旧服务器
+                            showServerSelection = true
                         }) {
                             HStack {
                                 Image(systemName: "icloud.and.arrow.up")
@@ -5637,6 +5637,9 @@ struct ServerSelectionView: View {
     @Binding var serverHost: String
     @Binding var serverPort: String
     @Binding var isPresented: Bool
+    @Binding var shouldStartUpload: Bool
+    @Binding var showToast: Bool
+    @Binding var toastMessage: String
 
     @State private var showManualInput: Bool = false
     @State private var manualIP: String = ""
@@ -5647,7 +5650,8 @@ struct ServerSelectionView: View {
     
     var body: some View {
         NavigationView {
-            ScrollView {
+            VStack(spacing: 0) {
+                ScrollView {
                 VStack(spacing: 20) {
                     // 扫描控制区域
                     if !serverDiscovery.isScanning {
@@ -5843,6 +5847,8 @@ struct ServerSelectionView: View {
                     Spacer(minLength: 40)
                 }
             }
+
+            }
             .navigationTitle("选择服务器")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -5868,6 +5874,8 @@ struct ServerSelectionView: View {
             .onAppear {
                 // 重置扫描状态，避免显示上次扫描的结果
                 serverDiscovery.scanCompleted = false
+                // 清除之前选中的服务器，要求用户重新选择
+                selectedServer = nil
                 serverDiscovery.triggerLocalNetworkPermission()
             }
         }
@@ -5894,35 +5902,32 @@ struct ServerSelectionView: View {
         .padding(.horizontal, 24)
     }
     
-    // 选择服务器（支持反选和自动关闭）
+    // 选择服务器并立即开始上传
     private func selectServer(_ server: ServerInfo) {
         // 震动反馈
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
         
-        // 如果点击已选中的服务器，则取消选中
-        if selectedServer?.id == server.id && selectedServer?.port == server.port {
-            selectedServer = nil
-            serverHost = ""
-            serverPort = "49153"
-            print("❌ 已取消选择服务器")
-        } else {
-            // 选中新服务器
-            selectedServer = server
-            serverHost = server.ipAddress
-            serverPort = server.port
-            print("✅ 已选择服务器: \(server.displayName) (用户: \(server.userName))")
-            
-            // 如果扫描还在进行，停止扫描
-            if serverDiscovery.isScanning {
-                serverDiscovery.stopScanning()
-                print("⏸️ 已自动停止扫描")
-            }
-            
-            // 自动关闭页面
-            isPresented = false
-            print("🚪 自动关闭服务器选择页面")
+        // 选中服务器
+        selectedServer = server
+        serverHost = server.ipAddress
+        serverPort = server.port
+        print("✅ 已选择服务器: \(server.displayName) (用户: \(server.userName))")
+        
+        // 如果扫描还在进行，停止扫描
+        if serverDiscovery.isScanning {
+            serverDiscovery.stopScanning()
+            print("⏸️ 已自动停止扫描")
         }
+        
+        // 触发上传并关闭页面
+        shouldStartUpload = true
+        isPresented = false
+        
+        // 显示Toast提示
+        toastMessage = "开始上传到 \(server.userName)"
+        showToast = true
+        print("🚀 触发上传并显示Toast")
     }
     
     // 测试连接
@@ -5992,7 +5997,15 @@ struct ServerSelectionView: View {
         if serverDiscovery.isScanning {
             serverDiscovery.stopScanning()
         }
+        
+        // 手动输入的服务器，直接开始上传
+        shouldStartUpload = true
         isPresented = false
+        
+        // 显示Toast提示
+        toastMessage = "开始上传到 \(manualIP)"
+        showToast = true
+        print("🚀 手动配置服务器，触发上传并显示Toast")
     }
 }
 
