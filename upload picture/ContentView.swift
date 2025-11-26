@@ -6535,42 +6535,62 @@ struct CustomMediaPicker: View {
             if allAssets.count < 1200 {  // 如果少于1200，可能遗漏了照片
                 print("⚠️ 检测到可能的遗漏，尝试从所有相册收集...")
                 var allAssetIdentifiers = Set<String>()
+                var totalCountBeforeDedup = 0
                 
                 // 收集所有智能相册的资源
+                var smartAlbumCount = 0
                 smartAlbums.enumerateObjects { collection, _, _ in
                     let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    smartAlbumCount += assets.count
                     assets.enumerateObjects { asset, _, _ in
                         allAssetIdentifiers.insert(asset.localIdentifier)
                     }
                 }
+                totalCountBeforeDedup += smartAlbumCount
+                print("   📱 智能相册: \(smartAlbumCount) 个项目（未去重）")
                 
                 // 收集所有用户相册的资源
+                var userAlbumCount = 0
                 userAlbums.enumerateObjects { collection, _, _ in
                     let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    userAlbumCount += assets.count
                     assets.enumerateObjects { asset, _, _ in
                         allAssetIdentifiers.insert(asset.localIdentifier)
                     }
                 }
+                totalCountBeforeDedup += userAlbumCount
+                print("   👤 用户相册: \(userAlbumCount) 个项目（未去重）")
                 
                 // 收集 iCloud 共享相册的资源
+                var sharedAlbumCount = 0
                 let sharedAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
                 sharedAlbums.enumerateObjects { collection, _, _ in
                     let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    sharedAlbumCount += assets.count
                     assets.enumerateObjects { asset, _, _ in
                         allAssetIdentifiers.insert(asset.localIdentifier)
                     }
                 }
+                totalCountBeforeDedup += sharedAlbumCount
+                print("   ☁️ 共享相册: \(sharedAlbumCount) 个项目（未去重）")
                 
                 // 收集隐藏相册的资源
+                var hiddenAlbumCount = 0
                 let hiddenAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAllHidden, options: nil)
                 if let hidden = hiddenAlbum.firstObject {
                     let assets = PHAsset.fetchAssets(in: hidden, options: nil)
+                    hiddenAlbumCount = assets.count
                     assets.enumerateObjects { asset, _, _ in
                         allAssetIdentifiers.insert(asset.localIdentifier)
                     }
                 }
+                totalCountBeforeDedup += hiddenAlbumCount
+                print("   🔒 隐藏相册: \(hiddenAlbumCount) 个项目（未去重）")
                 
-                print("📊 去重后的总数: \(allAssetIdentifiers.count) 个资源")
+                print("\n📊 统计结果：")
+                print("   - 去重前总数: \(totalCountBeforeDedup) 个项目")
+                print("   - 去重后总数: \(allAssetIdentifiers.count) 个资源")
+                print("   - 重复项数量: \(totalCountBeforeDedup - allAssetIdentifiers.count) 个")
                 
                 // 如果合并后的数量更多，使用合并结果
                 if allAssetIdentifiers.count > allAssets.count {
