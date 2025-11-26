@@ -765,11 +765,11 @@ class VideoMetadataHelper {
     }
     
     // 提取完整的视频元数据（可序列化为JSON）
-    static func extractCompleteMetadata(from videoURL: URL, asset: PHAsset? = nil) -> CompleteMetadata {
-        let avAsset = AVAsset(url: videoURL)
+    static func extractCompleteMetadata(from videoURL: URL, asset: PHAsset? = nil) async -> CompleteMetadata {
+        let avAsset = AVURLAsset(url: videoURL)
         
         // 基本信息
-        let duration = avAsset.duration.seconds
+        let duration = try? await avAsset.load(.duration).seconds
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
         
         // 创建日期（优先使用PHAsset的creationDate）
@@ -778,7 +778,7 @@ class VideoMetadataHelper {
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             creationDateString = formatter.string(from: assetCreationDate)
-        } else if let date = extractCreationDate(from: videoURL) {
+        } else if let date = await extractCreationDate(from: videoURL) {
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             creationDateString = formatter.string(from: date)
@@ -791,13 +791,14 @@ class VideoMetadataHelper {
         var videoBitrate: Int?
         var frameRate: Double?
         
-        if let videoTrack = avAsset.tracks(withMediaType: .video).first {
-            let size = videoTrack.naturalSize
-            videoWidth = Int(size.width)
-            videoHeight = Int(size.height)
+        if let videoTracks = try? await avAsset.loadTracks(withMediaType: .video), let videoTrack = videoTracks.first {
+            if let size = try? await videoTrack.load(.naturalSize) {
+                videoWidth = Int(size.width)
+                videoHeight = Int(size.height)
+            }
             
             // 编码格式
-            if let formatDescriptions = videoTrack.formatDescriptions as? [CMFormatDescription] {
+            if let formatDescriptions = try? await videoTrack.load(.formatDescriptions) {
                 for description in formatDescriptions {
                     let codecType = CMFormatDescriptionGetMediaSubType(description)
                     videoCodec = fourCharCodeToString(codecType)
@@ -805,10 +806,14 @@ class VideoMetadataHelper {
             }
             
             // 比特率
-            videoBitrate = Int(videoTrack.estimatedDataRate)
+            if let dataRate = try? await videoTrack.load(.estimatedDataRate) {
+                videoBitrate = Int(dataRate)
+            }
             
             // 帧率
-            frameRate = Double(videoTrack.nominalFrameRate)
+            if let nominalFrameRate = try? await videoTrack.load(.nominalFrameRate) {
+                frameRate = Double(nominalFrameRate)
+            }
         }
         
         // 音频轨道信息
@@ -817,9 +822,9 @@ class VideoMetadataHelper {
         var audioChannels: Int?
         var audioSampleRate: Double?
         
-        if let audioTrack = avAsset.tracks(withMediaType: .audio).first {
+        if let audioTracks = try? await avAsset.loadTracks(withMediaType: .audio), let audioTrack = audioTracks.first {
             // 编码格式
-            if let formatDescriptions = audioTrack.formatDescriptions as? [CMFormatDescription] {
+            if let formatDescriptions = try? await audioTrack.load(.formatDescriptions) {
                 for description in formatDescriptions {
                     let codecType = CMFormatDescriptionGetMediaSubType(description)
                     audioCodec = fourCharCodeToString(codecType)
@@ -833,7 +838,9 @@ class VideoMetadataHelper {
             }
             
             // 比特率
-            audioBitrate = Int(audioTrack.estimatedDataRate)
+            if let dataRate = try? await audioTrack.load(.estimatedDataRate) {
+                audioBitrate = Int(dataRate)
+            }
         }
         
         // GPS位置
@@ -841,16 +848,18 @@ class VideoMetadataHelper {
         var gpsLongitude: Double?
         var gpsAltitude: Double?
         
-        if let location = extractGPSLocation(from: videoURL) {
+        if let location = await extractGPSLocation(from: videoURL) {
             gpsLatitude = location.latitude
             gpsLongitude = location.longitude
         }
         
         // 从元数据提取GPS高度
-        for item in avAsset.commonMetadata {
-            if let key = item.key as? String, key.contains("altitude") || key.contains("Altitude") {
-                if let altitude = item.numberValue?.doubleValue {
-                    gpsAltitude = altitude
+        if let commonMetadata = try? await avAsset.load(.commonMetadata) {
+            for item in commonMetadata {
+                if let key = item.key as? String, key.contains("altitude") || key.contains("Altitude") {
+                    if let numberValue = try? await item.load(.value) as? NSNumber {
+                        gpsAltitude = numberValue.doubleValue
+                    }
                 }
             }
         }
@@ -860,49 +869,58 @@ class VideoMetadataHelper {
         var model: String?
         var software: String?
         
-        for item in avAsset.commonMetadata {
-            if item.commonKey == .commonKeyMake {
-                make = item.stringValue
-            } else if item.commonKey == .commonKeyModel {
-                model = item.stringValue
-            } else if item.commonKey == .commonKeySoftware {
-                software = item.stringValue
+        if let commonMetadata = try? await avAsset.load(.commonMetadata) {
+            for item in commonMetadata {
+                if item.commonKey == .commonKeyMake {
+                    make = try? await item.load(.stringValue)
+                } else if item.commonKey == .commonKeyModel {
+                    model = try? await item.load(.stringValue)
+                } else if item.commonKey == .commonKeySoftware {
+                    software = try? await item.load(.stringValue)
+                }
             }
         }
         
         // QuickTime元数据（转换为可序列化的字典）
         var metadataDict: [String: String] = [:]
-        for item in avAsset.commonMetadata {
-            if let key = item.commonKey?.rawValue ?? item.key as? String {
-                if let stringValue = item.stringValue {
-                    metadataDict[key] = stringValue
-                } else if let numberValue = item.numberValue {
-                    metadataDict[key] = numberValue.description
-                } else if let dateValue = item.dateValue {
-                    metadataDict[key] = dateValue.description
+        if let commonMetadata = try? await avAsset.load(.commonMetadata) {
+            for item in commonMetadata {
+                let key = item.commonKey?.rawValue ?? (item.key as? String)
+                if let key = key {
+                    if let stringValue = try? await item.load(.stringValue) {
+                        metadataDict[key] = stringValue
+                    } else if let numberValue = try? await item.load(.value) as? NSNumber {
+                        metadataDict[key] = numberValue.description
+                    } else if let dateValue = try? await item.load(.dateValue) {
+                        metadataDict[key] = dateValue.description
+                    }
                 }
             }
         }
         
         // 所有格式的元数据
-        for format in avAsset.availableMetadataFormats {
-            let items = avAsset.metadata(forFormat: format)
-            for item in items {
-                if let key = item.key as? String {
-                    if let stringValue = item.stringValue {
-                        metadataDict["\(format).\(key)"] = stringValue
-                    } else if let numberValue = item.numberValue {
-                        metadataDict["\(format).\(key)"] = numberValue.description
+        if let availableFormats = try? await avAsset.load(.availableMetadataFormats) {
+            for format in availableFormats {
+                let items = try? await avAsset.loadMetadata(for: format)
+                if let items = items {
+                    for item in items {
+                        if let key = item.key as? String {
+                            if let stringValue = try? await item.load(.stringValue) {
+                                metadataDict["\(format).\(key)"] = stringValue
+                            } else if let numberValue = try? await item.load(.value) as? NSNumber {
+                                metadataDict["\(format).\(key)"] = numberValue.description
+                            }
+                        }
                     }
                 }
             }
         }
         
         // 可用的元数据格式列表
-        let availableFormats = avAsset.availableMetadataFormats.map { $0.rawValue }
+        let availableFormats = (try? await avAsset.load(.availableMetadataFormats))?.map { $0.rawValue } ?? []
         
         return CompleteMetadata(
-            duration: duration,
+            duration: duration ?? 0,
             fileSize: fileSize,
             creationDate: creationDateString,
             videoWidth: videoWidth,
@@ -926,25 +944,30 @@ class VideoMetadataHelper {
     }
     
     // 从视频URL提取元数据（保留原有方法）
-    static func extractMetadata(from videoURL: URL) -> [String: Any]? {
-        let asset = AVAsset(url: videoURL)
+    static func extractMetadata(from videoURL: URL) async -> [String: Any]? {
+        let asset = AVURLAsset(url: videoURL)
         var metadata: [String: Any] = [:]
         
         // 提取通用元数据
-        for item in asset.commonMetadata {
-            if let key = item.commonKey?.rawValue,
-               let value = item.value {
-                metadata[key] = value
+        if let commonMetadata = try? await asset.load(.commonMetadata) {
+            for item in commonMetadata {
+                if let key = item.commonKey?.rawValue,
+                   let value = try? await item.load(.value) {
+                    metadata[key] = value
+                }
             }
         }
         
         // 提取QuickTime元数据
-        for format in asset.availableMetadataFormats {
-            let items = asset.metadata(forFormat: format)
-            for item in items {
-                if let key = item.key as? String,
-                   let value = item.value {
-                    metadata[key] = value
+        if let availableFormats = try? await asset.load(.availableMetadataFormats) {
+            for format in availableFormats {
+                if let items = try? await asset.loadMetadata(for: format) {
+                    for item in items {
+                        if let key = item.key as? String,
+                           let value = try? await item.load(.value) {
+                            metadata[key] = value
+                        }
+                    }
                 }
             }
         }
@@ -953,17 +976,19 @@ class VideoMetadataHelper {
     }
     
     // 提取创建时间
-    static func extractCreationDate(from videoURL: URL) -> Date? {
-        let asset = AVAsset(url: videoURL)
+    static func extractCreationDate(from videoURL: URL) async -> Date? {
+        let asset = AVURLAsset(url: videoURL)
         
         // 方法1: 从commonMetadata获取
-        for item in asset.commonMetadata {
-            if item.commonKey == .commonKeyCreationDate {
-                if let dateString = item.stringValue {
-                    let formatter = ISO8601DateFormatter()
-                    return formatter.date(from: dateString)
-                } else if let date = item.dateValue {
-                    return date
+        if let commonMetadata = try? await asset.load(.commonMetadata) {
+            for item in commonMetadata {
+                if item.commonKey == .commonKeyCreationDate {
+                    if let dateString = try? await item.load(.stringValue) {
+                        let formatter = ISO8601DateFormatter()
+                        return formatter.date(from: dateString)
+                    } else if let date = try? await item.load(.dateValue) {
+                        return date
+                    }
                 }
             }
         }
@@ -978,26 +1003,31 @@ class VideoMetadataHelper {
     }
     
     // 提取GPS位置信息
-    static func extractGPSLocation(from videoURL: URL) -> (latitude: Double, longitude: Double)? {
-        let asset = AVAsset(url: videoURL)
+    static func extractGPSLocation(from videoURL: URL) async -> (latitude: Double, longitude: Double)? {
+        let asset = AVURLAsset(url: videoURL)
         
-        for item in asset.commonMetadata {
-            if item.commonKey == .commonKeyLocation {
-                if let locationString = item.stringValue {
-                    // 解析位置字符串 (格式: "+37.7749-122.4194/")
-                    return parseLocationString(locationString)
+        if let commonMetadata = try? await asset.load(.commonMetadata) {
+            for item in commonMetadata {
+                if item.commonKey == .commonKeyLocation {
+                    if let locationString = try? await item.load(.stringValue) {
+                        // 解析位置字符串 (格式: "+37.7749-122.4194/")
+                        return parseLocationString(locationString)
+                    }
                 }
             }
         }
         
         // QuickTime格式的GPS
-        for format in asset.availableMetadataFormats {
-            let items = asset.metadata(forFormat: format)
-            for item in items {
-                if let key = item.key as? String {
-                    if key.contains("GPS") || key.contains("location") {
-                        if let value = item.value {
-                            print("GPS元数据: \(key) = \(value)")
+        if let availableFormats = try? await asset.load(.availableMetadataFormats) {
+            for format in availableFormats {
+                if let items = try? await asset.loadMetadata(for: format) {
+                    for item in items {
+                        if let key = item.key as? String {
+                            if key.contains("GPS") || key.contains("location") {
+                                if let value = try? await item.load(.value) {
+                                    print("GPS元数据: \(key) = \(value)")
+                                }
+                            }
                         }
                     }
                 }
@@ -1032,21 +1062,21 @@ class VideoMetadataHelper {
     }
     
     // 提取视频信息（分辨率、时长、编码等）
-    static func extractVideoInfo(from videoURL: URL) -> (duration: Double, width: Int, height: Int, codec: String?)? {
-        let asset = AVAsset(url: videoURL)
+    static func extractVideoInfo(from videoURL: URL) async -> (duration: Double, width: Int, height: Int, codec: String?)? {
+        let asset = AVURLAsset(url: videoURL)
         
-        guard let track = asset.tracks(withMediaType: .video).first else {
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video), let track = tracks.first else {
             return nil
         }
         
-        let duration = asset.duration.seconds
-        let size = track.naturalSize
+        let duration = (try? await asset.load(.duration).seconds) ?? 0
+        let size = (try? await track.load(.naturalSize)) ?? .zero
         let width = Int(size.width)
         let height = Int(size.height)
         
         // 提取编码格式
         var codec: String?
-        if let formatDescriptions = track.formatDescriptions as? [CMFormatDescription] {
+        if let formatDescriptions = try? await track.load(.formatDescriptions) {
             for description in formatDescriptions {
                 let codecType = CMFormatDescriptionGetMediaSubType(description)
                 codec = fourCharCodeToString(codecType)
@@ -1069,12 +1099,12 @@ class VideoMetadataHelper {
     }
     
     // 打印视频元数据信息（用于调试）
-    static func printMetadata(from videoURL: URL) {
+    static func printMetadata(from videoURL: URL) async {
         print("🎬 视频元数据信息:")
         print("   文件: \(videoURL.lastPathComponent)")
         
         // 创建时间
-        if let creationDate = extractCreationDate(from: videoURL) {
+        if let creationDate = await extractCreationDate(from: videoURL) {
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
             print("   📅 创建时间: \(formatter.string(from: creationDate))")
@@ -1083,12 +1113,12 @@ class VideoMetadataHelper {
         }
         
         // GPS位置
-        if let gps = extractGPSLocation(from: videoURL) {
+        if let gps = await extractGPSLocation(from: videoURL) {
             print("   📍 GPS位置: 纬度 \(gps.latitude), 经度 \(gps.longitude)")
         }
         
         // 视频信息
-        if let info = extractVideoInfo(from: videoURL) {
+        if let info = await extractVideoInfo(from: videoURL) {
             print("   📐 分辨率: \(info.width) x \(info.height)")
             print("   ⏱️ 时长: \(String(format: "%.1f", info.duration))秒")
             if let codec = info.codec {
@@ -1097,27 +1127,36 @@ class VideoMetadataHelper {
         }
         
         // 其他元数据
-        let asset = AVAsset(url: videoURL)
-        print("   📦 元数据项数: \(asset.commonMetadata.count)")
-        
-        // 详细元数据（可选）
-        for item in asset.commonMetadata {
-            if let key = item.commonKey?.rawValue,
-               let value = item.stringValue ?? item.numberValue?.description ?? item.dateValue?.description {
-                print("   ℹ️ \(key): \(value)")
+        let asset = AVURLAsset(url: videoURL)
+        if let commonMetadata = try? await asset.load(.commonMetadata) {
+            print("   📦 元数据项数: \(commonMetadata.count)")
+            
+            // 详细元数据（可选）
+            for item in commonMetadata {
+                if let key = item.commonKey?.rawValue {
+                    let stringValue = try? await item.load(.stringValue)
+                    let numberValue = try? await item.load(.value) as? NSNumber
+                    let dateValue = try? await item.load(.dateValue)
+                    
+                    if let value = stringValue ?? numberValue?.description ?? dateValue?.description {
+                        print("   ℹ️ \(key): \(value)")
+                    }
+                }
             }
         }
     }
     
     // 检查视频是否包含元数据
-    static func hasMetadata(in videoURL: URL) -> Bool {
-        let asset = AVAsset(url: videoURL)
-        return !asset.commonMetadata.isEmpty || !asset.metadata.isEmpty
+    static func hasMetadata(in videoURL: URL) async -> Bool {
+        let asset = AVURLAsset(url: videoURL)
+        let commonMetadata = (try? await asset.load(.commonMetadata)) ?? []
+        let metadata = (try? await asset.load(.metadata)) ?? []
+        return !commonMetadata.isEmpty || !metadata.isEmpty
     }
     
     // 检查是否包含创建时间
-    static func hasCreationDate(in videoURL: URL) -> Bool {
-        return extractCreationDate(from: videoURL) != nil
+    static func hasCreationDate(in videoURL: URL) async -> Bool {
+        return await extractCreationDate(from: videoURL) != nil
     }
 }
 
@@ -1552,7 +1591,7 @@ class MultipartFormInputStream: InputStream {
         self.headerData = header.data(using: .utf8)
         
         // 准备元数据头部（如果有元数据）
-        if let metadata = metadata {
+        if metadata != nil {
             var metadataHeader = "\r\n"
             metadataHeader += "--\(boundary)\r\n"
             metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
@@ -1791,7 +1830,7 @@ class ImageMultipartInputStream: InputStream {
         self.imageHeaderData = imageHeader.data(using: .utf8)
         
         // 准备元数据头部（如果有）
-        if let metadata = metadata {
+        if metadata != nil {
             var metadataHeader = "\r\n"
             metadataHeader += "--\(boundary)\r\n"
             metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
@@ -2038,7 +2077,7 @@ class LivePhotoMultipartInputStream: InputStream {
         self.typeFieldData = typeField.data(using: .utf8)
         
         // 准备元数据头部（如果有）
-        if let metadata = metadata {
+        if metadata != nil {
             var metadataHeader = "\r\n"
             metadataHeader += "--\(boundary)\r\n"
             metadataHeader += "Content-Disposition: form-data; name=\"metadata\"\r\n"
@@ -4486,13 +4525,15 @@ struct ContentView: View {
                     print("✅ 成功获取视频 URL: \(videoURL)")
                     
                     // 验证视频元数据
-                    if VideoMetadataHelper.hasMetadata(in: videoURL) {
-                        print("   ✅ 视频包含元数据")
-                        if VideoMetadataHelper.hasCreationDate(in: videoURL) {
-                            print("   ✅ 包含创建时间")
+                    Task {
+                        if await VideoMetadataHelper.hasMetadata(in: videoURL) {
+                            print("   ✅ 视频包含元数据")
+                            if await VideoMetadataHelper.hasCreationDate(in: videoURL) {
+                                print("   ✅ 包含创建时间")
+                            }
+                        } else {
+                            print("   ⚠️ 视频不包含元数据")
                         }
-                    } else {
-                        print("   ⚠️ 视频不包含元数据")
                     }
                     
                     continuation.resume(returning: videoURL)
@@ -4589,8 +4630,8 @@ struct ContentView: View {
         if let videoURL = videoURL {
             print("✅ Live Photo 视频提取成功")
             // 验证视频元数据
-            if VideoMetadataHelper.hasMetadata(in: videoURL) {
-                VideoMetadataHelper.printMetadata(from: videoURL)
+            if await VideoMetadataHelper.hasMetadata(in: videoURL) {
+                await VideoMetadataHelper.printMetadata(from: videoURL)
             } else {
                 print("⚠️ Live Photo 视频不包含元数据")
             }
@@ -5156,9 +5197,9 @@ struct ContentView: View {
         
         // 🔍 检查并打印视频元数据
         print("📤 准备上传视频: \(url.lastPathComponent)")
-        if VideoMetadataHelper.hasMetadata(in: url) {
+        if await VideoMetadataHelper.hasMetadata(in: url) {
             print("   ✅ 视频包含元数据，将保留创建时间等信息")
-            VideoMetadataHelper.printMetadata(from: url)
+            await VideoMetadataHelper.printMetadata(from: url)
         } else {
             print("   ⚠️ 警告：视频不包含元数据（可能已丢失创建时间等信息）")
         }
@@ -5182,7 +5223,7 @@ struct ContentView: View {
         let boundary = UUID().uuidString
         
         // 🔑 提取完整的视频元数据
-        let completeMetadata = VideoMetadataHelper.extractCompleteMetadata(from: url, asset: asset)
+        let completeMetadata = await VideoMetadataHelper.extractCompleteMetadata(from: url, asset: asset)
         
         // 序列化为JSON
         var metadataJSON: Data?
@@ -5302,7 +5343,7 @@ struct ContentView: View {
         }
         
         // 🔍 验证视频元数据
-        if VideoMetadataHelper.hasMetadata(in: videoURL) {
+        if await VideoMetadataHelper.hasMetadata(in: videoURL) {
             print("   ✅ Live Photo视频包含元数据")
         } else {
             print("   ⚠️ Live Photo视频不包含元数据")
@@ -5310,7 +5351,7 @@ struct ContentView: View {
         
         // 📊 提取完整元数据
         let imageMetadata = EXIFHelper.extractCompleteMetadata(from: imageData, asset: imageAsset)
-        let videoMetadata = VideoMetadataHelper.extractCompleteMetadata(from: videoURL, asset: videoAsset)
+        let videoMetadata = await VideoMetadataHelper.extractCompleteMetadata(from: videoURL, asset: videoAsset)
         
         let livePhotoMetadata = LivePhotoCompleteMetadata(
             imageMetadata: imageMetadata,
