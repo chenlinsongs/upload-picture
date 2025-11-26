@@ -2424,6 +2424,7 @@ struct ContentView: View {
     @State private var shouldStartUpload: Bool = false
     @State private var showToast: Bool = false
     @State private var toastMessage: String = ""
+    @State private var showSettings: Bool = false
     
     // 服务器配置 - 可手动指定或通过服务器发现自动获取
     @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
@@ -2468,10 +2469,24 @@ struct ContentView: View {
     }
     
     var body: some View {
-        VStack {
-            batchUploadView
+        NavigationStack {
+            VStack {
+                batchUploadView
+            }
+            .padding()
+            .navigationTitle("照片上传")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(action: {
+                        showSettings = true
+                    }) {
+                        Image(systemName: "gearshape")
+                            .imageScale(.large)
+                    }
+                }
+            }
         }
-        .padding()
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             // 🔥 监听内存警告
             handleMemoryWarning()
@@ -2486,6 +2501,12 @@ struct ContentView: View {
                 shouldStartUpload: $shouldStartUpload,
                 showToast: $showToast,
                 toastMessage: $toastMessage
+            )
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(
+                maxConcurrentUploads: $maxConcurrentUploads,
+                isPresented: $showSettings
             )
         }
         .onChange(of: shouldStartUpload) { newValue in
@@ -2878,31 +2899,7 @@ struct ContentView: View {
                 }
                 .frame(maxHeight: 400)
                 
-                // 并发数控制
-                if !isUploading {
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text("并发上传数:")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                            
-                            Spacer()
-                            
-                            Stepper("\(maxConcurrentUploads) 个", value: $maxConcurrentUploads, in: 1...5)
-                                .font(.subheadline)
-                        }
-                        
-                        Text("同时上传 \(maxConcurrentUploads) 个文件，数值越大速度越快但占用资源越多")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
-                    .background(Color.gray.opacity(0.1))
-                    .cornerRadius(8)
-                    .padding(.horizontal)
-                }
+
                 
                 // 批量上传按钮
                 VStack(spacing: 10) {
@@ -6277,6 +6274,7 @@ struct CustomMediaPicker: View {
     @State private var selectedAssets: Set<String> = []
     @State private var isLoading = false
     @State private var thumbnails: [String: UIImage] = [:]
+    @State private var showLimitedAccessAlert = false
     
     private let imageManager = PHCachingImageManager()
     private let thumbnailSize = CGSize(width: 200, height: 200)
@@ -6284,6 +6282,33 @@ struct CustomMediaPicker: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
+
+                // ⚠️ 有限访问权限警告横幅
+                if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("照片访问权限受限")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                            Text("只能访问部分照片，点击查看如何开启完整访问")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 12)
+                    .background(Color.orange.opacity(0.15))
+                    .onTapGesture {
+                        showLimitedAccessAlert = true
+                    }
+                }
+                
                 // 顶部统计信息
                 if !isLoading && !allAssets.isEmpty {
                     HStack {
@@ -6361,6 +6386,16 @@ struct CustomMediaPicker: View {
         .onAppear {
             loadAllAssets()
         }
+        .alert("照片访问权限受限", isPresented: $showLimitedAccessAlert) {
+            Button("去设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("当前仅能访问 \(allAssets.count) 张照片。\n\n要访问所有照片，请：\n1. 打开「设置」>「隐私与安全性」>「照片」\n2. 找到本应用\n3. 选择「完全访问」或「所有照片」")
+        }
     }
     
     private var mediaGridView: some View {
@@ -6387,10 +6422,168 @@ struct CustomMediaPicker: View {
         isLoading = true
         
         Task {
+            // 检查并请求完整照片库访问权限
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            print("📸 当前照片权限状态: \(status.rawValue)")
+            
+            if status == .limited {
+                print("⚠️ 当前仅有「有限照片访问」权限，只能访问部分照片")
+                // 提示用户修改权限
+                await MainActor.run {
+                    self.showLimitedAccessAlert = true
+                }
+            } else if status != .authorized {
+                print("🔐 请求照片库完整访问权限...")
+                let newStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                if newStatus == .limited {
+                    print("⚠️ 用户选择了「有限照片访问」，只能访问选中的照片")
+                } else if newStatus != .authorized {
+                    print("❌ 未获得照片访问权限")
+                    await MainActor.run {
+                        self.isLoading = false
+                    }
+                    return
+                }
+            }
+            
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             
-            let fetchResult = PHAsset.fetchAssets(with: fetchOptions)
+            // 🔑 包含 iCloud 照片（非常重要！）
+            fetchOptions.includeHiddenAssets = true  // ✅ 包含隐藏照片
+            fetchOptions.includeAllBurstAssets = true  // ✅ 包含连拍照片
+            // 注意：默认会包含 iCloud 照片，但可能需要等待同步
+            
+            // 🔍 调试：检查不同类型的资源数量
+            let allPhotos = PHAsset.fetchAssets(with: .image, options: fetchOptions)
+            let allVideos = PHAsset.fetchAssets(with: .video, options: fetchOptions)
+            
+            // 🔑 方法1: 直接获取所有媒体（默认方式）
+            let defaultAssets = PHAsset.fetchAssets(with: fetchOptions)
+            
+            // 🔑 方法2: 尝试从"所有照片"智能相册获取（可能包含更多）
+            var allAssets = defaultAssets
+            
+            // 📊 收集所有相册信息（用于调试和后续处理）
+            let userAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+            let smartAlbums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .any, options: nil)
+            
+            // 尝试从"所有照片"智能相册获取
+            let allPhotosAlbums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumUserLibrary, options: nil)
+            if let allPhotosAlbum = allPhotosAlbums.firstObject {
+                let assetsFromAllPhotos = PHAsset.fetchAssets(in: allPhotosAlbum, options: fetchOptions)
+                print("📌 从「所有照片」智能相册: \(assetsFromAllPhotos.count) 个")
+                if assetsFromAllPhotos.count > defaultAssets.count {
+                    allAssets = assetsFromAllPhotos
+                    print("✅ 使用「所有照片」相册（数量更多）")
+                }
+            }
+            
+            print("🔍 照片库统计：")
+            print("   - 照片数量: \(allPhotos.count)")
+            print("   - 视频数量: \(allVideos.count)")
+            print("   - 总媒体数: \(allAssets.count)")
+            
+            // 🔍 检查所有相册
+            
+            print("\n📁 相册列表：")
+            print("📂 用户相册（\(userAlbums.count) 个）：")
+            userAlbums.enumerateObjects { collection, _, _ in
+                let count = PHAsset.fetchAssets(in: collection, options: nil).count
+                if count > 0 {
+                    print("   - \(collection.localizedTitle ?? "未命名"): \(count) 个项目")
+                }
+            }
+            
+            print("\n🔖 智能相册：")
+            smartAlbums.enumerateObjects { collection, _, _ in
+                let count = PHAsset.fetchAssets(in: collection, options: nil).count
+                if count > 0 {
+                    print("   - \(collection.localizedTitle ?? "未命名"): \(count) 个项目")
+                }
+            }
+            
+            // 🔍 特别检查隐藏和删除的照片
+            print("\n🔐 特殊相册检查：")
+            let hiddenAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAllHidden, options: nil)
+            if let hidden = hiddenAlbum.firstObject {
+                let hiddenCount = PHAsset.fetchAssets(in: hidden, options: nil).count
+                print("   - 已隐藏: \(hiddenCount) 个项目")
+            }
+            
+            let recentlyDeletedAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumRecentlyAdded, options: nil)
+            if let recentlyAdded = recentlyDeletedAlbum.firstObject {
+                let recentlyAddedCount = PHAsset.fetchAssets(in: recentlyAdded, options: nil).count
+                print("   - 最近添加: \(recentlyAddedCount) 个项目")
+            }
+            
+            // 检查共享相册
+            let sharedAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
+            print("   - iCloud 共享相册: \(sharedAlbums.count) 个")
+            var sharedCount = 0
+            sharedAlbums.enumerateObjects { collection, _, _ in
+                let count = PHAsset.fetchAssets(in: collection, options: nil).count
+                sharedCount += count
+                if count > 0 {
+                    print("     • \(collection.localizedTitle ?? "未命名"): \(count) 个")
+                }
+            }
+            print("   - 共享照片总数: \(sharedCount) 个")
+            print("")
+            
+            // 🔑 方法3: 终极方案 - 如果以上方法仍不够，合并所有相册的照片
+            if allAssets.count < 1200 {  // 如果少于1200，可能遗漏了照片
+                print("⚠️ 检测到可能的遗漏，尝试从所有相册收集...")
+                var allAssetIdentifiers = Set<String>()
+                
+                // 收集所有智能相册的资源
+                smartAlbums.enumerateObjects { collection, _, _ in
+                    let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    assets.enumerateObjects { asset, _, _ in
+                        allAssetIdentifiers.insert(asset.localIdentifier)
+                    }
+                }
+                
+                // 收集所有用户相册的资源
+                userAlbums.enumerateObjects { collection, _, _ in
+                    let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    assets.enumerateObjects { asset, _, _ in
+                        allAssetIdentifiers.insert(asset.localIdentifier)
+                    }
+                }
+                
+                // 收集 iCloud 共享相册的资源
+                let sharedAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
+                sharedAlbums.enumerateObjects { collection, _, _ in
+                    let assets = PHAsset.fetchAssets(in: collection, options: nil)
+                    assets.enumerateObjects { asset, _, _ in
+                        allAssetIdentifiers.insert(asset.localIdentifier)
+                    }
+                }
+                
+                // 收集隐藏相册的资源
+                let hiddenAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAllHidden, options: nil)
+                if let hidden = hiddenAlbum.firstObject {
+                    let assets = PHAsset.fetchAssets(in: hidden, options: nil)
+                    assets.enumerateObjects { asset, _, _ in
+                        allAssetIdentifiers.insert(asset.localIdentifier)
+                    }
+                }
+                
+                print("📊 去重后的总数: \(allAssetIdentifiers.count) 个资源")
+                
+                // 如果合并后的数量更多，使用合并结果
+                if allAssetIdentifiers.count > allAssets.count {
+                    print("✅ 使用合并方案（发现了 \(allAssetIdentifiers.count - allAssets.count) 个额外资源）")
+                    let fetchResult = PHAsset.fetchAssets(
+                        withLocalIdentifiers: Array(allAssetIdentifiers), 
+                        options: fetchOptions
+                    )
+                    allAssets = fetchResult
+                }
+            }
+            
+            let fetchResult = allAssets
             var assets: [PHAsset] = []
             
             fetchResult.enumerateObjects { asset, _, _ in
@@ -6399,6 +6592,7 @@ struct CustomMediaPicker: View {
             
             await MainActor.run {
                 self.allAssets = assets
+                print("📸 相册加载完成：共 \(assets.count) 个媒体资源")
                 self.isLoading = false
             }
             
@@ -6415,15 +6609,26 @@ struct CustomMediaPicker: View {
         
         // 批量预加载前面的资源
         imageManager.startCachingImages(
-            for: Array(assets.prefix(50)),
+            for: Array(assets.prefix(100)),
             targetSize: thumbnailSize,
             contentMode: .aspectFill,
             options: options
         )
         
-        // 异步加载所有缩略图
-        for asset in assets {
-            await loadThumbnail(for: asset)
+        // 分批并发加载缩略图（每批30个）
+        let batchSize = 30
+        for batchStart in stride(from: 0, to: assets.count, by: batchSize) {
+            let batchEnd = min(batchStart + batchSize, assets.count)
+            let batch = Array(assets[batchStart..<batchEnd])
+            
+            // 并发加载当前批次
+            await withTaskGroup(of: Void.self) { group in
+                for asset in batch {
+                    group.addTask {
+                        await self.loadThumbnail(for: asset)
+                    }
+                }
+            }
         }
     }
     
@@ -6647,6 +6852,70 @@ struct AirDropServerCard: View {
     }
 }
 
+
+// MARK: - 设置视图
+struct SettingsView: View {
+    @Binding var maxConcurrentUploads: Int
+    @Binding var isPresented: Bool
+    
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("上传设置")) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("并发上传数")
+                                .font(.body)
+                            Spacer()
+                            Stepper("\(maxConcurrentUploads) 个", value: $maxConcurrentUploads, in: 1...10)
+                                .font(.body)
+                        }
+                        
+                        Text("同时上传 \(maxConcurrentUploads) 个文件。数值越大速度越快，但占用资源越多。建议范围：3-5个")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                
+                Section(header: Text("说明")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label {
+                            Text("并发数太高可能导致内存溢出")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                        }
+                        
+                        Label {
+                            Text("建议根据设备性能调整")
+                        } icon: {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundColor(.blue)
+                        }
+                        
+                        Label {
+                            Text("默认值为5个")
+                        } icon: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundColor(.green)
+                        }
+                    }
+                    .font(.caption)
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") {
+                        isPresented = false
+                    }
+                }
+            }
+        }
+    }
+}
 
 // MARK: - View扩展（用于关闭键盘）
 extension View {
