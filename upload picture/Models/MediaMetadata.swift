@@ -52,3 +52,4 @@ struct LivePhotoCompleteMetadata: Codable {
     let videoMetadata: VideoMetadataHelper.CompleteMetadata
 }
 
+

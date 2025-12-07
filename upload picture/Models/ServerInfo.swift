@@ -40,3 +40,4 @@ struct ServerInfo: Codable, Identifiable, Equatable {
     }
 }
 
+
