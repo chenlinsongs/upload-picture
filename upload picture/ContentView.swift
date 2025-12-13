@@ -145,7 +145,32 @@ struct ContentView: View {
         !serverHost.isEmpty && !serverPort.isEmpty
     }
     
+    // 🆕 Tab选择状态
+    @State private var selectedTab: Int = 0
+    
+    // 🆕 浏览功能专用的服务器选择状态
+    @State private var showBrowserServerSelection: Bool = false
+    
     var body: some View {
+        TabView(selection: $selectedTab) {
+            // Tab 1: 上传功能
+            uploadTab
+                .tabItem {
+                    Label("上传", systemImage: "square.and.arrow.up")
+                }
+                .tag(0)
+            
+            // Tab 2: 浏览功能
+            browserTab
+                .tabItem {
+                    Label("浏览", systemImage: "photo.on.rectangle")
+                }
+                .tag(1)
+        }
+    }
+    
+    // MARK: - 上传Tab
+    private var uploadTab: some View {
         NavigationStack {
             VStack {
                 batchUploadView
@@ -3065,6 +3090,59 @@ struct ContentView: View {
             uploadStatus = "❌ 视频上传失败: \(error.localizedDescription)"
             uploadProgress = 0
         }
+    }
+    
+    // MARK: - 浏览Tab（新增功能）
+    private var browserTab: some View {
+        Group {
+            if let server = selectedServer {
+                ServerBrowserView(serverInfo: server)
+            } else {
+                noBrowserServerSelectedView
+            }
+        }
+        .sheet(isPresented: $showBrowserServerSelection) {
+            // 🆕 使用统一的 ServerSelectionView，设置 triggerUpload: false
+            ServerSelectionView(
+                serverDiscovery: serverDiscovery,
+                selectedServer: $selectedServer,
+                serverHost: $serverHost,
+                serverPort: $serverPort,
+                isPresented: $showBrowserServerSelection,
+                shouldStartUpload: $shouldStartUpload,
+                showToast: $showToast,
+                toastMessage: $toastMessage,
+                triggerUpload: false  // 🔑 关键：浏览模式不触发上传
+            )
+        }
+    }
+    
+    private var noBrowserServerSelectedView: some View {
+        VStack(spacing: 20) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 60))
+                .foregroundColor(.gray)
+
+            Text("请先选择服务器")
+                .font(.headline)
+                .foregroundColor(.secondary)
+
+            Text("选择服务器后即可浏览图片")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+
+            Button {
+                showBrowserServerSelection = true
+            } label: {
+                Label("选择服务器", systemImage: "server.rack")
+                    .font(.body)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding()
     }
 }
 

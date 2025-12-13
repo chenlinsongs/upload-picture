@@ -10,6 +10,9 @@ struct ServerSelectionView: View {
     @Binding var shouldStartUpload: Bool
     @Binding var showToast: Bool
     @Binding var toastMessage: String
+    
+    // 🆕 模式控制：是否触发上传（false=仅浏览）
+    var triggerUpload: Bool = true
 
     @State private var showManualInput: Bool = false
     @State private var manualIP: String = ""
@@ -290,14 +293,18 @@ struct ServerSelectionView: View {
             print("⏸️ 已自动停止扫描")
         }
         
-        // 触发上传并关闭页面
-        shouldStartUpload = true
-        isPresented = false
+        // 根据模式决定是否触发上传
+        if triggerUpload {
+            shouldStartUpload = true
+            toastMessage = "开始上传到 \(server.userName)"
+            print("🚀 触发上传并显示Toast")
+        } else {
+            toastMessage = "已连接到 \(server.userName)"
+            print("🌐 浏览模式：仅选择服务器，不触发上传")
+        }
         
-        // 显示Toast提示
-        toastMessage = "开始上传到 \(server.userName)"
+        isPresented = false
         showToast = true
-        print("🚀 触发上传并显示Toast")
     }
     
     // 测试连接
@@ -368,13 +375,17 @@ struct ServerSelectionView: View {
             serverDiscovery.stopScanning()
         }
         
-        // 手动输入的服务器，直接开始上传
-        shouldStartUpload = true
-        isPresented = false
+        // 根据模式决定是否触发上传
+        if triggerUpload {
+            shouldStartUpload = true
+            toastMessage = "开始上传到 \(manualIP)"
+            print("🚀 手动配置服务器，触发上传并显示Toast")
+        } else {
+            toastMessage = "已连接到 \(manualIP)"
+            print("🌐 浏览模式：手动配置服务器，不触发上传")
+        }
         
-        // 显示Toast提示
-        toastMessage = "开始上传到 \(manualIP)"
+        isPresented = false
         showToast = true
-        print("🚀 手动配置服务器，触发上传并显示Toast")
     }
 }

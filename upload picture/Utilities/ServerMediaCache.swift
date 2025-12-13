@@ -1,0 +1,159 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+/// 服务器媒体缓存管理
+class ServerMediaCache {
+    // 内存缓存
+    private let memoryCache = NSCache<NSString, UIImage>()
+    
+    // 磁盘缓存目录
+    private let diskCacheURL: URL
+    
+    init() {
+        let cacheDir = FileManager.default.urls(
+            for: .cachesDirectory,
+            in: .userDomainMask
+        )[0]
+        
+        diskCacheURL = cacheDir.appendingPathComponent("ServerMedia", isDirectory: true)
+        
+        // 创建目录
+        try? FileManager.default.createDirectory(
+            at: diskCacheURL,
+            withIntermediateDirectories: true
+        )
+        
+        // 配置内存缓存
+        memoryCache.countLimit = 50  // 最多50张
+        memoryCache.totalCostLimit = 50 * 1024 * 1024  // 50MB
+    }
+    
+    // MARK: - 缩略图缓存
+    
+    func getThumbnail(for key: String) -> Image? {
+        // 先查内存
+        if let uiImage = memoryCache.object(forKey: key as NSString) {
+            return Image(uiImage: uiImage)
+        }
+        
+        // 再查磁盘
+        let fileURL = thumbnailURL(for: key)
+        guard let data = try? Data(contentsOf: fileURL),
+              let uiImage = UIImage(data: data) else {
+            return nil
+        }
+        
+        // 放入内存缓存
+        memoryCache.setObject(uiImage, forKey: key as NSString)
+        return Image(uiImage: uiImage)
+    }
+    
+    func cacheThumbnail(_ image: Image, for key: String) {
+        guard let uiImage = image.asUIImage() else { return }
+        
+        // 内存缓存
+        memoryCache.setObject(uiImage, forKey: key as NSString)
+        
+        // 磁盘缓存
+        let thumbnailDir = diskCacheURL.appendingPathComponent("thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: thumbnailDir, withIntermediateDirectories: true)
+        
+        let fileURL = thumbnailDir.appendingPathComponent("\(key).jpg")
+        if let data = uiImage.jpegData(compressionQuality: 0.8) {
+            try? data.write(to: fileURL)
+        }
+    }
+    
+    private func thumbnailURL(for key: String) -> URL {
+        diskCacheURL
+            .appendingPathComponent("thumbnails", isDirectory: true)
+            .appendingPathComponent("\(key).jpg")
+    }
+    
+    // MARK: - 原图缓存（Data 格式）
+    
+    func getFullImage(for key: String) -> Data? {
+        let fileURL = fullImageURL(for: key)
+        return try? Data(contentsOf: fileURL)
+    }
+    
+    func cacheFullImage(_ data: Data, for key: String) {
+        let fullImageDir = diskCacheURL.appendingPathComponent("fullImages", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fullImageDir, withIntermediateDirectories: true)
+        
+        let fileURL = fullImageURL(for: key)
+        try? data.write(to: fileURL)
+    }
+    
+    private func fullImageURL(for key: String) -> URL {
+        diskCacheURL
+            .appendingPathComponent("fullImages", isDirectory: true)
+            .appendingPathComponent("\(key).dat")
+    }
+    
+    // MARK: - 根目录封面缓存
+    
+    func getRootCover(rootId: String) -> Image? {
+        let key = "root_\(rootId)"
+        return getThumbnail(for: key)
+    }
+    
+    func cacheRootCover(_ image: Image, rootId: String) {
+        let key = "root_\(rootId)"
+        cacheThumbnail(image, for: key)
+    }
+    
+    // MARK: - 清理
+    
+    func clearMemoryCache() {
+        memoryCache.removeAllObjects()
+    }
+    
+    func clearDiskCache() {
+        try? FileManager.default.removeItem(at: diskCacheURL)
+        try? FileManager.default.createDirectory(
+            at: diskCacheURL,
+            withIntermediateDirectories: true
+        )
+    }
+    
+    func getCacheSize() -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: diskCacheURL,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else {
+            return 0
+        }
+        
+        var totalSize: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let resourceValues = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+               let fileSize = resourceValues.fileSize {
+                totalSize += Int64(fileSize)
+            }
+        }
+        
+        return totalSize
+    }
+}
+
+// MARK: - Image Extension
+
+extension Image {
+    func asUIImage() -> UIImage? {
+        let controller = UIHostingController(rootView: self)
+        let view = controller.view
+        
+        let targetSize = controller.view.intrinsicContentSize
+        view?.bounds = CGRect(origin: .zero, size: targetSize)
+        view?.backgroundColor = .clear
+        
+        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        return renderer.image { _ in
+            view?.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+        }
+    }
+}
+
+
