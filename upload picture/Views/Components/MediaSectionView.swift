@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MediaSectionView: View {
     let files: [FileSystemItem]
+    let viewModel: ServerBrowserViewModel
     let onSelectFile: (FileSystemItem) -> Void
     
     private let columns = [
@@ -18,7 +19,7 @@ struct MediaSectionView: View {
             
             LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(files) { file in
-                    MediaCard(file: file)
+                    MediaCard(file: file, viewModel: viewModel)
                         .onTapGesture {
                             onSelectFile(file)
                         }
@@ -30,6 +31,7 @@ struct MediaSectionView: View {
 
 struct MediaCard: View {
     let file: FileSystemItem
+    let viewModel: ServerBrowserViewModel
     
     var body: some View {
         ZStack {
@@ -87,6 +89,10 @@ struct MediaCard: View {
         .frame(height: 120)
         .clipped()
         .cornerRadius(8)
+        .onAppear {
+            // 🆕 懒加载：只在卡片出现时才加载缩略图
+            viewModel.loadThumbnailForFile(file)
+        }
     }
     
     private func formatDuration(_ seconds: Double) -> String {

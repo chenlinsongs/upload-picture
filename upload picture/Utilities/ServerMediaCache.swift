@@ -59,16 +59,24 @@ class ServerMediaCache {
         let thumbnailDir = diskCacheURL.appendingPathComponent("thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: thumbnailDir, withIntermediateDirectories: true)
         
-        let fileURL = thumbnailDir.appendingPathComponent("\(key).jpg")
+        // 将key转换为安全的文件名
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        let fileURL = thumbnailDir.appendingPathComponent("\(safeKey).jpg")
+        
         if let data = uiImage.jpegData(compressionQuality: 0.8) {
             try? data.write(to: fileURL)
         }
     }
     
     private func thumbnailURL(for key: String) -> URL {
-        diskCacheURL
+        // 将key转换为安全的文件名（替换路径分隔符）
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        
+        return diskCacheURL
             .appendingPathComponent("thumbnails", isDirectory: true)
-            .appendingPathComponent("\(key).jpg")
+            .appendingPathComponent("\(safeKey).jpg")
     }
     
     // MARK: - 原图缓存（Data 格式）
@@ -82,14 +90,22 @@ class ServerMediaCache {
         let fullImageDir = diskCacheURL.appendingPathComponent("fullImages", isDirectory: true)
         try? FileManager.default.createDirectory(at: fullImageDir, withIntermediateDirectories: true)
         
-        let fileURL = fullImageURL(for: key)
+        // 将key转换为安全的文件名
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        let fileURL = fullImageDir.appendingPathComponent("\(safeKey).dat")
+        
         try? data.write(to: fileURL)
     }
     
     private func fullImageURL(for key: String) -> URL {
-        diskCacheURL
+        // 将key转换为安全的文件名
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        
+        return diskCacheURL
             .appendingPathComponent("fullImages", isDirectory: true)
-            .appendingPathComponent("\(key).dat")
+            .appendingPathComponent("\(safeKey).dat")
     }
     
     // MARK: - 根目录封面缓存

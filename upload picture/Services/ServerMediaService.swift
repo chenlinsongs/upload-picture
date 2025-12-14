@@ -78,8 +78,13 @@ class ServerMediaService {
         rootId: String,
         fileId: String
     ) async throws -> Data {
+        // 使用查询参数方式
+        guard let encodedFileId = fileId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            throw ServiceError.invalidResponse
+        }
+        
         let url = URL(
-            string: "\(baseURL)/image/roots/\(rootId)/thumbnail/\(fileId)"
+            string: "\(baseURL)/image/thumbnail?rootId=\(rootId)&fileId=\(encodedFileId)"
         )!
         let (data, response) = try await urlSession.data(from: url)
         
@@ -97,8 +102,13 @@ class ServerMediaService {
         fileId: String,
         progressHandler: @escaping (Double) -> Void = { _ in }
     ) async throws -> Data {
+        // 使用查询参数方式
+        guard let encodedFileId = fileId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            throw ServiceError.invalidResponse
+        }
+        
         let url = URL(
-            string: "\(baseURL)/image/roots/\(rootId)/download/\(fileId)"
+            string: "\(baseURL)/image/download?rootId=\(rootId)&fileId=\(encodedFileId)"
         )!
         
         let (data, response) = try await urlSession.data(from: url)

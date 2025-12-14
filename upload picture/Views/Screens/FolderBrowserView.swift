@@ -11,9 +11,7 @@ struct FolderBrowserView: View {
                     BreadcrumbNavigationView(
                         breadcrumbs: viewModel.breadcrumbs,
                         onTapCrumb: { breadcrumb in
-                            Task {
-                                await viewModel.navigateTo(path: breadcrumb.path)
-                            }
+                            viewModel.navigateTo(path: breadcrumb.path)
                         }
                     )
                     .padding(.horizontal)
@@ -29,9 +27,7 @@ struct FolderBrowserView: View {
                             FolderSectionView(
                                 folders: viewModel.folders,
                                 onSelectFolder: { folder in
-                                    Task {
-                                        await viewModel.enterFolder(folder)
-                                    }
+                                    viewModel.enterFolder(folder)
                                 }
                             )
                         }
@@ -40,6 +36,7 @@ struct FolderBrowserView: View {
                         if !viewModel.files.isEmpty {
                             MediaSectionView(
                                 files: viewModel.files,
+                                viewModel: viewModel,
                                 onSelectFile: { file in
                                     viewModel.previewFile(file)
                                 }
@@ -73,9 +70,7 @@ struct FolderBrowserView: View {
                         }
                     } else {
                         Button {
-                            Task {
-                                await viewModel.goBack()
-                            }
+                            viewModel.goBack()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")

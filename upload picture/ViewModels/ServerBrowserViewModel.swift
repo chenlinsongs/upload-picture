@@ -108,6 +108,12 @@ class ServerBrowserViewModel: ObservableObject {
         selectedRoot = root
         navigationStack = ["/"]
         currentPath = "/"
+        
+        // 清空数据，显示加载状态
+        folders = []
+        files = []
+        isLoading = true
+        
         await loadCurrentDirectory()
     }
     
@@ -125,12 +131,11 @@ class ServerBrowserViewModel: ObservableObject {
     func loadCurrentDirectory() async {
         guard let root = selectedRoot else { return }
         
-        // 取消旧的加载任务
-        loadingTask?.cancel()
-        cancelAllThumbnailTasks()
-        
-        isLoading = true
+        // 注意：isLoading 应该在调用前就已经设置为 true
         errorMessage = nil
+        
+        print("⏱️ 开始加载目录: \(currentPath)")
+        let startTime = Date()
         
         do {
             let result = try await mediaService.browseFolder(
@@ -138,46 +143,70 @@ class ServerBrowserViewModel: ObservableObject {
                 path: currentPath
             )
             
+            let networkTime = Date().timeIntervalSince(startTime)
+            print("⏱️ 网络请求耗时: \(String(format: "%.2f", networkTime))秒, 文件数: \(result.items.count)")
+            
             folders = result.items.filter { $0.isFolder }
             files = result.items.filter { $0.isMediaFile }
+            
+            let totalTime = Date().timeIntervalSince(startTime)
+            print("⏱️ 总耗时: \(String(format: "%.2f", totalTime))秒, 文件夹: \(folders.count), 媒体: \(files.count)")
             
             // ✅ 立即显示界面
             isLoading = false
             
-            // ✅ 后台异步加载缩略图，不阻塞界面
-            Task {
-                await loadThumbnails(for: files, rootId: root.id)
-            }
+            // ⚠️ 不再自动加载所有缩略图，改为按需懒加载
+            // 缩略图将在 MediaCard 的 .onAppear 中加载
             
         } catch {
             errorMessage = "加载失败: \(error.localizedDescription)"
             isLoading = false
+            print("❌ 加载失败: \(error)")
         }
     }
     
-    func enterFolder(_ folder: FileSystemItem) async {
+    func enterFolder(_ folder: FileSystemItem) {
         // 取消旧任务
         loadingTask?.cancel()
+        cancelAllThumbnailTasks()
         
+        // ✅ 乐观导航：立即更新路径和清空数据（同步执行，立即返回）
         navigationStack.append(folder.path)
         currentPath = folder.path
-        await loadCurrentDirectory()
+        folders = []
+        files = []
+        isLoading = true
+        
+        // ✅ 异步加载新数据（不阻塞当前调用）
+        Task {
+            await loadCurrentDirectory()
+        }
     }
     
-    func goBack() async {
+    func goBack() {
         guard canGoBack else { return }
         
         // 取消旧任务
         loadingTask?.cancel()
+        cancelAllThumbnailTasks()
         
+        // ✅ 乐观导航：立即更新路径和清空数据（同步执行，立即返回）
         navigationStack.removeLast()
         currentPath = navigationStack.last ?? "/"
-        await loadCurrentDirectory()
+        folders = []
+        files = []
+        isLoading = true
+        
+        // ✅ 异步加载新数据
+        Task {
+            await loadCurrentDirectory()
+        }
     }
     
-    func navigateTo(path: String) async {
+    func navigateTo(path: String) {
         // 取消旧任务
         loadingTask?.cancel()
+        cancelAllThumbnailTasks()
         
         // 清理导航栈到指定路径
         while let last = navigationStack.last, last != path, canGoBack {
@@ -189,35 +218,46 @@ class ServerBrowserViewModel: ObservableObject {
             navigationStack.append(path)
         }
         currentPath = path
-        await loadCurrentDirectory()
+        
+        // ✅ 立即清空旧数据，显示加载状态（同步执行，立即返回）
+        folders = []
+        files = []
+        isLoading = true
+        
+        // ✅ 异步加载新数据
+        Task {
+            await loadCurrentDirectory()
+        }
     }
     
     func refresh() async {
+        // 刷新时不清空数据，直接重新加载
+        isLoading = true
         await loadCurrentDirectory()
     }
     
     // MARK: - 缩略图加载
     
-    private func loadThumbnails(
-        for files: [FileSystemItem],
-        rootId: String
-    ) async {
-        // ✅ 优化：不再等待，直接异步加载所有缩略图
-        // 并发控制由 semaphore 限制为最多3个同时下载
+    /// 🆕 懒加载单个文件的缩略图（按需加载）
+    func loadThumbnailForFile(_ file: FileSystemItem) {
+        guard let root = selectedRoot else { return }
         
-        for (index, file) in files.enumerated() {
-            let task = Task { [weak self] in
-                guard let self = self else { return }
-                
-                // ✅ 前20个立即开始加载，后续的稍微延迟
-                if index >= 20 {
-                    try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒延迟
-                }
-                
-                await self.loadSingleThumbnail(file: file, rootId: rootId)
-            }
-            thumbnailTasks[file.id] = task
+        // 如果已经有任务在加载，不重复创建
+        if thumbnailTasks[file.id] != nil {
+            return
         }
+        
+        // 如果已经有缩略图，不需要加载
+        if file.thumbnailImage != nil {
+            return
+        }
+        
+        // 创建加载任务
+        let task = Task { [weak self] in
+            guard let self = self else { return }
+            await self.loadSingleThumbnail(file: file, rootId: root.id)
+        }
+        thumbnailTasks[file.id] = task
     }
     
     private func loadSingleThumbnail(
