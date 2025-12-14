@@ -132,37 +132,27 @@ class ServerBrowserViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         
-        // 创建新的加载任务
-        loadingTask = Task {
-            do {
-                let result = try await mediaService.browseFolder(
-                    rootId: root.id,
-                    path: currentPath
-                )
-                
-                // 检查任务是否被取消
-                guard !Task.isCancelled else {
-                    return
-                }
-                
-                folders = result.items.filter { $0.isFolder }
-                files = result.items.filter { $0.isMediaFile }
-                
-                // 预加载缩略图
+        do {
+            let result = try await mediaService.browseFolder(
+                rootId: root.id,
+                path: currentPath
+            )
+            
+            folders = result.items.filter { $0.isFolder }
+            files = result.items.filter { $0.isMediaFile }
+            
+            // ✅ 立即显示界面
+            isLoading = false
+            
+            // ✅ 后台异步加载缩略图，不阻塞界面
+            Task {
                 await loadThumbnails(for: files, rootId: root.id)
-                
-            } catch {
-                // 忽略取消错误
-                if !Task.isCancelled {
-                    errorMessage = "加载失败: \(error.localizedDescription)"
-                }
             }
             
+        } catch {
+            errorMessage = "加载失败: \(error.localizedDescription)"
             isLoading = false
-            loadingTask = nil
         }
-        
-        await loadingTask?.value
     }
     
     func enterFolder(_ folder: FileSystemItem) async {
@@ -212,34 +202,21 @@ class ServerBrowserViewModel: ObservableObject {
         for files: [FileSystemItem],
         rootId: String
     ) async {
-        // 优先加载前20个
-        let priorityFiles = Array(files.prefix(20))
+        // ✅ 优化：不再等待，直接异步加载所有缩略图
+        // 并发控制由 semaphore 限制为最多3个同时下载
         
-        for file in priorityFiles {
-            let task = Task {
-                await loadSingleThumbnail(file: file, rootId: rootId)
+        for (index, file) in files.enumerated() {
+            let task = Task { [weak self] in
+                guard let self = self else { return }
+                
+                // ✅ 前20个立即开始加载，后续的稍微延迟
+                if index >= 20 {
+                    try? await Task.sleep(nanoseconds: 100_000_000) // 0.1秒延迟
+                }
+                
+                await self.loadSingleThumbnail(file: file, rootId: rootId)
             }
             thumbnailTasks[file.id] = task
-        }
-        
-        // 等待优先级文件加载完成
-        await withTaskGroup(of: Void.self) { group in
-            for file in priorityFiles {
-                group.addTask {
-                    await self.loadSingleThumbnail(file: file, rootId: rootId)
-                }
-            }
-        }
-        
-        // 后续文件延迟加载
-        if files.count > 20 {
-            let remainingFiles = Array(files.dropFirst(20))
-            for file in remainingFiles {
-                let task = Task {
-                    await loadSingleThumbnail(file: file, rootId: rootId)
-                }
-                thumbnailTasks[file.id] = task
-            }
         }
     }
     
@@ -339,34 +316,62 @@ class ServerBrowserViewModel: ObservableObject {
             )
             
             // 保存到相册
-            await saveToPhotoLibrary(data: data, fileName: file.name)
+            await saveToPhotoLibrary(data: data, fileName: file.name, fileType: file.type)
         } catch {
             errorMessage = "下载失败: \(error.localizedDescription)"
         }
     }
     
-    private func saveToPhotoLibrary(data: Data, fileName: String) async {
+    private func saveToPhotoLibrary(data: Data, fileName: String, fileType: FileSystemItemType) async {
         // 检查相册权限
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         
         guard status == .authorized || status == .limited else {
             await MainActor.run {
-                errorMessage = "需要相册权限才能保存图片"
+                errorMessage = "需要相册权限才能保存媒体文件"
             }
             return
         }
         
-        // 保存图片
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let creationRequest = PHAssetCreationRequest.forAsset()
-                creationRequest.addResource(with: .photo, data: data, options: nil)
+            switch fileType {
+            case .image:
+                // 保存图片 - 直接使用数据
+                try await PHPhotoLibrary.shared().performChanges {
+                    let creationRequest = PHAssetCreationRequest.forAsset()
+                    creationRequest.addResource(with: .photo, data: data, options: nil)
+                }
+                
+            case .video:
+                // 保存视频 - 需要先写入临时文件
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(fileName.components(separatedBy: ".").last ?? "mp4")
+                
+                try data.write(to: tempURL)
+                
+                try await PHPhotoLibrary.shared().performChanges {
+                    let creationRequest = PHAssetCreationRequest.forAsset()
+                    creationRequest.addResource(with: .video, fileURL: tempURL, options: nil)
+                }
+                
+                // 清理临时文件
+                try? FileManager.default.removeItem(at: tempURL)
+                
+            case .livePhoto:
+                // Live Photo 暂时按图片处理
+                try await PHPhotoLibrary.shared().performChanges {
+                    let creationRequest = PHAssetCreationRequest.forAsset()
+                    creationRequest.addResource(with: .photo, data: data, options: nil)
+                }
+                
+            case .folder:
+                // 文件夹不应该到这里
+                throw ServiceError.serverError("无法保存文件夹")
             }
             
             await MainActor.run {
-                // 显示成功提示
                 print("✅ 已保存到相册: \(fileName)")
-                // 可以通过 errorMessage 或添加新的 successMessage 显示
             }
         } catch {
             await MainActor.run {
