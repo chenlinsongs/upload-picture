@@ -321,7 +321,11 @@ class ServerBrowserViewModel: ObservableObject {
         selectedFile = file
     }
     
-    func loadFullImage(file: FileSystemItem) async throws -> Data {
+    func loadFullImage(
+        file: FileSystemItem, 
+        progressHandler: @escaping (Double) -> Void = { _ in },
+        detailHandler: @escaping (Int64, Int64, Double) -> Void = { _, _, _ in }
+    ) async throws -> Data {
         guard let root = selectedRoot else {
             throw ServiceError.serverError("未选择根目录")
         }
@@ -330,14 +334,20 @@ class ServerBrowserViewModel: ObservableObject {
         let cacheKey = "\(root.id)_\(file.id)_full"
         if let cachedData = cacheManager.getFullImage(for: cacheKey) {
             print("从缓存加载原图: \(file.name)")
+            // 从缓存加载，立即完成
+            await MainActor.run {
+                progressHandler(1.0)
+            }
             return cachedData
         }
         
-        // 🆕 缓存未命中，从服务器下载
+        // 🆕 缓存未命中，从服务器下载（带进度和详细信息）
         print("从服务器下载原图: \(file.name)")
         let data = try await mediaService.downloadFile(
             rootId: root.id,
-            fileId: file.id
+            fileId: file.id,
+            progressHandler: progressHandler,
+            detailHandler: detailHandler
         )
         
         // 🆕 缓存原图数据
@@ -346,13 +356,19 @@ class ServerBrowserViewModel: ObservableObject {
         return data
     }
     
-    func downloadFile(_ file: FileSystemItem) async {
+    func downloadFile(
+        _ file: FileSystemItem, 
+        progressHandler: @escaping (Double) -> Void = { _ in },
+        detailHandler: @escaping (Int64, Int64, Double) -> Void = { _, _, _ in }
+    ) async {
         guard let root = selectedRoot else { return }
         
         do {
             let data = try await mediaService.downloadFile(
                 rootId: root.id,
-                fileId: file.id
+                fileId: file.id,
+                progressHandler: progressHandler,
+                detailHandler: detailHandler
             )
             
             // 保存到相册
@@ -360,6 +376,11 @@ class ServerBrowserViewModel: ObservableObject {
         } catch {
             errorMessage = "下载失败: \(error.localizedDescription)"
         }
+    }
+    
+    /// 直接保存数据到相册（供外部调用）
+    func saveToPhotoLibraryDirect(data: Data, fileName: String, fileType: FileSystemItemType) async {
+        await saveToPhotoLibrary(data: data, fileName: fileName, fileType: fileType)
     }
     
     private func saveToPhotoLibrary(data: Data, fileName: String, fileType: FileSystemItemType) async {

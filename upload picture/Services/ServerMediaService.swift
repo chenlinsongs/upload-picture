@@ -100,11 +100,12 @@ class ServerMediaService {
         return data
     }
     
-    /// 下载原图/视频
+    /// 下载原图/视频（带进度和详细信息）
     func downloadFile(
         rootId: String,
         fileId: String,
-        progressHandler: @escaping (Double) -> Void = { _ in }
+        progressHandler: @escaping (Double) -> Void = { _ in },
+        detailHandler: @escaping (Int64, Int64, Double) -> Void = { _, _, _ in }
     ) async throws -> Data {
         // 使用查询参数方式（与服务端@RequestParam匹配）
         guard let encodedFileId = fileId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
@@ -116,18 +117,87 @@ class ServerMediaService {
         )!
         
         print("🔍 请求下载文件: \(url.absoluteString)")
-        let (data, response) = try await urlSession.data(from: url)
         
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            print("❌ 文件下载失败: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
-            throw ServiceError.invalidResponse
+        // 创建下载任务以获取进度
+        return try await withCheckedThrowingContinuation { continuation in
+            let delegate = DownloadDelegate(
+                progressHandler: progressHandler,
+                detailHandler: detailHandler,
+                continuation: continuation
+            )
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let task = session.downloadTask(with: url)
+            delegate.task = task
+            task.resume()
         }
-        
-        print("✅ 文件下载成功，大小: \(data.count) bytes")
-        return data
     }
 }
+
+// MARK: - 下载进度委托
+class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    let progressHandler: (Double) -> Void
+    let detailHandler: (Int64, Int64, Double) -> Void
+    let continuation: CheckedContinuation<Data, Error>
+    weak var task: URLSessionDownloadTask?
+    
+    private var startTime: Date?
+    private var lastUpdateTime: Date?
+    private var lastBytesWritten: Int64 = 0
+    
+    init(
+        progressHandler: @escaping (Double) -> Void,
+        detailHandler: @escaping (Int64, Int64, Double) -> Void,
+        continuation: CheckedContinuation<Data, Error>
+    ) {
+        self.progressHandler = progressHandler
+        self.detailHandler = detailHandler
+        self.continuation = continuation
+        self.startTime = Date()
+        self.lastUpdateTime = Date()
+    }
+    
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        
+        // 计算下载速率
+        let now = Date()
+        let timeSinceStart = now.timeIntervalSince(startTime ?? now)
+        let speed = timeSinceStart > 0 ? Double(totalBytesWritten) / timeSinceStart : 0
+        
+        DispatchQueue.main.async {
+            self.progressHandler(progress)
+            self.detailHandler(totalBytesWritten, totalBytesExpectedToWrite, speed)
+        }
+        
+        lastUpdateTime = now
+        lastBytesWritten = totalBytesWritten
+    }
+    
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        do {
+            let data = try Data(contentsOf: location)
+            
+            guard let httpResponse = downloadTask.response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
+                continuation.resume(throwing: ServiceError.invalidResponse)
+                return
+            }
+            
+            print("✅ 文件下载成功，大小: \(data.count) bytes")
+            continuation.resume(returning: data)
+        } catch {
+            continuation.resume(throwing: error)
+        }
+    }
+    
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error {
+            print("❌ 文件下载失败: \(error.localizedDescription)")
+            continuation.resume(throwing: error)
+        }
+    }
+}
+
 
 // MARK: - 响应模型
 
