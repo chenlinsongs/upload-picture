@@ -106,6 +106,10 @@ struct ImageDetailView: View {
                 await loadFullImage()
             }
         }
+        .onDisappear {
+            // 🔥 重要：清理临时视频文件
+            cleanupTempVideo()
+        }
         .alert("保存成功", isPresented: $showSuccessAlert) {
             Button("好的", role: .cancel) { }
         } message: {
@@ -134,10 +138,10 @@ struct ImageDetailView: View {
         defer { isLoading = false }
         
         do {
-            // 下载视频数据
+            // 下载视频数据（会使用缓存）
             let data = try await viewModel.loadFullImage(file: file)
             
-            // 写入临时文件
+            // 写入临时文件（AVPlayer 需要文件 URL）
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension(file.name.components(separatedBy: ".").last ?? "mp4")
@@ -148,6 +152,14 @@ struct ImageDetailView: View {
             print("✅ 视频加载成功: \(file.name)")
         } catch {
             print("❌ 加载视频失败: \(error)")
+        }
+    }
+    
+    private func cleanupTempVideo() {
+        // 清理临时视频文件（如果存在）
+        if let url = videoURL {
+            try? FileManager.default.removeItem(at: url)
+            print("🧹 清理临时视频文件: \(url.lastPathComponent)")
         }
     }
     

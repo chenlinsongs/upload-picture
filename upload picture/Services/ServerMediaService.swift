@@ -78,7 +78,7 @@ class ServerMediaService {
         rootId: String,
         fileId: String
     ) async throws -> Data {
-        // 使用查询参数方式
+        // 使用查询参数方式（与服务端@RequestParam匹配）
         guard let encodedFileId = fileId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             throw ServiceError.invalidResponse
         }
@@ -86,23 +86,27 @@ class ServerMediaService {
         let url = URL(
             string: "\(baseURL)/image/thumbnail?rootId=\(rootId)&fileId=\(encodedFileId)"
         )!
+        
+        print("🔍 请求缩略图: \(url.absoluteString)")
         let (data, response) = try await urlSession.data(from: url)
         
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else {
+            print("❌ 缩略图请求失败: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             throw ServiceError.invalidResponse
         }
         
+        print("✅ 缩略图加载成功，大小: \(data.count) bytes")
         return data
     }
     
-    /// 下载原图
+    /// 下载原图/视频
     func downloadFile(
         rootId: String,
         fileId: String,
         progressHandler: @escaping (Double) -> Void = { _ in }
     ) async throws -> Data {
-        // 使用查询参数方式
+        // 使用查询参数方式（与服务端@RequestParam匹配）
         guard let encodedFileId = fileId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             throw ServiceError.invalidResponse
         }
@@ -111,13 +115,16 @@ class ServerMediaService {
             string: "\(baseURL)/image/download?rootId=\(rootId)&fileId=\(encodedFileId)"
         )!
         
+        print("🔍 请求下载文件: \(url.absoluteString)")
         let (data, response) = try await urlSession.data(from: url)
         
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else {
+            print("❌ 文件下载失败: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
             throw ServiceError.invalidResponse
         }
         
+        print("✅ 文件下载成功，大小: \(data.count) bytes")
         return data
     }
 }

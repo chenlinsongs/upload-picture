@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Binding var maxConcurrentUploads: Int
     @Binding var isPresented: Bool
+    @State private var showingCacheManagement = false
     
     var body: some View {
         NavigationView {
@@ -22,6 +23,22 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
+                }
+                
+                // 缓存管理入口
+                Section(header: Text("缓存管理")) {
+                    Button(action: {
+                        showingCacheManagement = true
+                    }) {
+                        HStack {
+                            Label("缓存管理", systemImage: "externaldrive")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .foregroundColor(.secondary)
+                                .font(.caption)
+                        }
+                        .foregroundColor(.primary)
+                    }
                 }
                 
                 Section(header: Text("说明")) {
@@ -58,6 +75,9 @@ struct SettingsView: View {
                         isPresented = false
                     }
                 }
+            }
+            .sheet(isPresented: $showingCacheManagement) {
+                CacheManagementView()
             }
         }
     }
