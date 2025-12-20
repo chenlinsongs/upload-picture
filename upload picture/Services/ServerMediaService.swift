@@ -6,7 +6,13 @@ class ServerMediaService {
     private let baseURL: String
     private let urlSession: URLSession
     
+    // 🔥 公开属性（供断点续传使用）
+    let serverIP: String
+    let serverPort: String  // 保持为 String，与 ServerInfo 一致
+    
     init(serverInfo: ServerInfo) {
+        self.serverIP = serverInfo.ipAddress
+        self.serverPort = serverInfo.port
         self.baseURL = "http://\(serverInfo.ipAddress):\(serverInfo.port)"
         
         let configuration = URLSessionConfiguration.default

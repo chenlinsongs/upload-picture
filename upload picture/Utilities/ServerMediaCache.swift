@@ -37,7 +37,7 @@ class ServerMediaCache {
             return Image(uiImage: uiImage)
         }
         
-        // 再查磁盘
+        // 再查磁盘（同步读取，快速且不造成线程爆炸）
         let fileURL = thumbnailURL(for: key)
         guard let data = try? Data(contentsOf: fileURL),
               let uiImage = UIImage(data: data) else {

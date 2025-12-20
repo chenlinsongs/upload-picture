@@ -81,7 +81,8 @@ struct FolderBrowserView: View {
                 }
             }
             .overlay {
-                if viewModel.isLoading {
+                // 🔥 只在初始加载时显示（files和folders都为空）
+                if viewModel.isLoading && viewModel.files.isEmpty && viewModel.folders.isEmpty {
                     ProgressView()
                         .scaleEffect(1.5)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

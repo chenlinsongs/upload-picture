@@ -26,11 +26,18 @@ class ServerBrowserViewModel: ObservableObject {
     // MARK: - Private Properties
     
     private var navigationStack: [String] = ["/"]
-    private let mediaService: ServerMediaService
-    private let cacheManager: ServerMediaCache
+    let mediaService: ServerMediaService  // 🔥 改为 internal，供 ImageDetailView 访问
+    let cacheManager: ServerMediaCache  // 🔥 改为 internal，供 ImageDetailView 访问
     private var thumbnailTasks: [String: Task<Void, Never>] = [:]
     private var loadingTask: Task<Void, Never>? // 🆕 主加载任务
-    private let semaphore = AsyncSemaphore(value: 3) // 最多3个并发
+    private let semaphore = AsyncSemaphore(value: 15) // 🔥 增加并发数到15，提升加载速度
+    
+    // MARK: - 🔥 公开属性（供断点续传使用）
+    
+    /// 当前选中的根目录（别名，兼容旧代码）
+    var currentRoot: MediaRoot? {
+        return selectedRoot
+    }
     
     // MARK: - Computed Properties
     
@@ -102,28 +109,44 @@ class ServerBrowserViewModel: ObservableObject {
     }
     
     func selectRoot(_ root: MediaRoot) async {
-        // 取消所有进行中的任务
-        cancelAllTasks()
+        print("🔹 selectRoot 开始: \(root.name)")
+        
+        // 🔥 只取消主加载任务，不取消缩略图任务
+        loadingTask?.cancel()
+        loadingTask = nil
         
         selectedRoot = root
         navigationStack = ["/"]
         currentPath = "/"
         
-        // 清空数据，显示加载状态
+        // 清空显示数据
+        print("🔹 清空 folders 和 files（画布立即显示）")
         folders = []
         files = []
-        isLoading = true
         
-        await loadCurrentDirectory()
+        // 🔥 不设置 isLoading = true，让画布立即显示
+        // isLoading 将在 loadCurrentDirectory 内部管理
+        
+        // 🔥 异步加载（不阻塞）
+        print("🔹 启动后台加载任务")
+        loadingTask = Task {
+            await loadCurrentDirectory()
+        }
+        
+        print("🔹 selectRoot 立即返回（画布已显示，数据后台加载）")
     }
     
     func deselectRoot() {
+        print("🔹 deselectRoot 开始")
         selectedRoot = nil
         navigationStack = ["/"]
         currentPath = "/"
         folders = []
         files = []
+        
+        // 🔥 取消所有任务，防止后台继续加载
         cancelAllTasks()
+        print("🔹 deselectRoot 完成，已取消所有任务")
     }
     
     // MARK: - 文件夹浏览
@@ -131,8 +154,10 @@ class ServerBrowserViewModel: ObservableObject {
     func loadCurrentDirectory() async {
         guard let root = selectedRoot else { return }
         
-        // 注意：isLoading 应该在调用前就已经设置为 true
         errorMessage = nil
+        
+        // 🔥 标记加载中（但不阻塞 UI，因为 overlay 只在初始状态显示）
+        isLoading = true
         
         print("⏱️ 开始加载目录: \(currentPath)")
         let startTime = Date()
@@ -146,17 +171,16 @@ class ServerBrowserViewModel: ObservableObject {
             let networkTime = Date().timeIntervalSince(startTime)
             print("⏱️ 网络请求耗时: \(String(format: "%.2f", networkTime))秒, 文件数: \(result.items.count)")
             
+            // 🔥 立即更新数据并关闭加载状态
             folders = result.items.filter { $0.isFolder }
             files = result.items.filter { $0.isMediaFile }
+            isLoading = false
             
             let totalTime = Date().timeIntervalSince(startTime)
             print("⏱️ 总耗时: \(String(format: "%.2f", totalTime))秒, 文件夹: \(folders.count), 媒体: \(files.count)")
+            print("✅ 画布已显示，缩略图将按需懒加载")
             
-            // ✅ 立即显示界面
-            isLoading = false
-            
-            // ⚠️ 不再自动加载所有缩略图，改为按需懒加载
-            // 缩略图将在 MediaCard 的 .onAppear 中加载
+            // ✅ 缩略图将在 MediaCard 的 .onAppear 中按需加载
             
         } catch {
             errorMessage = "加载失败: \(error.localizedDescription)"
@@ -264,22 +288,25 @@ class ServerBrowserViewModel: ObservableObject {
         file: FileSystemItem,
         rootId: String
     ) async {
-        // 检查缓存
-        let cacheKey = "\(rootId)_\(file.id)"
-        if let cached = cacheManager.getThumbnail(for: cacheKey) {
-            updateFileThumbnail(fileId: file.id, image: cached)
-            return
-        }
-        
-        // 并发控制
+        // 🔥 使用并发控制（包括缓存读取）
         await semaphore.wait()
         defer {
-            // 使用Task异步调用signal，避免阻塞
             Task {
                 await semaphore.signal()
             }
         }
         
+        let cacheKey = "\(rootId)_\(file.id)"
+        
+        // 检查缓存（在并发控制内，避免300个任务同时读取磁盘）
+        if let cached = cacheManager.getThumbnail(for: cacheKey) {
+            await MainActor.run {
+                updateFileThumbnail(fileId: file.id, image: cached)
+            }
+            return
+        }
+        
+        // 缓存未命中，从网络加载
         do {
             let data = try await mediaService.loadThumbnail(
                 rootId: rootId,
@@ -289,7 +316,9 @@ class ServerBrowserViewModel: ObservableObject {
             if let uiImage = UIImage(data: data) {
                 let image = Image(uiImage: uiImage)
                 cacheManager.cacheThumbnail(image, for: cacheKey)
-                updateFileThumbnail(fileId: file.id, image: image)
+                await MainActor.run {
+                    updateFileThumbnail(fileId: file.id, image: image)
+                }
             }
         } catch {
             print("加载缩略图失败 [\(file.name)]: \(error)")
@@ -297,6 +326,7 @@ class ServerBrowserViewModel: ObservableObject {
     }
     
     private func updateFileThumbnail(fileId: String, image: Image) {
+        // 🔥 必须在主线程调用
         if let index = files.firstIndex(where: { $0.id == fileId }) {
             files[index].thumbnailImage = image
         }
