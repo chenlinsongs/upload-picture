@@ -13,6 +13,18 @@ struct MediaPreviewContainerView: View {
     /// 文件列表（只包含媒体文件，不含文件夹）
     let files: [FileSystemItem]
     
+    /// 保存成功提示
+    @State private var showSaveSuccess = false
+    
+    /// 🔥 每个页面的加载状态（使用文件 ID 作为 key）
+    @State private var pageLoadingStates: [String: Bool] = [:]
+    
+    /// 当前页面是否正在加载
+    private var isCurrentPageLoading: Bool {
+        guard let file = currentFile else { return true }
+        return pageLoadingStates[file.id] ?? true
+    }
+    
     init(viewModel: ServerBrowserViewModel, files: [FileSystemItem], initialIndex: Int) {
         self.viewModel = viewModel
         self.files = files
@@ -29,13 +41,33 @@ struct MediaPreviewContainerView: View {
                     ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
                         MediaPreviewPage(
                             file: file,
-                            viewModel: viewModel
+                            viewModel: viewModel,
+                            onLoadingStateChanged: { isLoading in
+                                // 🔥 每个页面报告自己的加载状态
+                                pageLoadingStates[file.id] = isLoading
+                            }
                         )
                         .tag(index)
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never)) // 隐藏系统的页面指示器
                 .ignoresSafeArea()
+                
+                // 🔥 底部图片索引指示器（仅在加载完成后显示）
+                if !isCurrentPageLoading {
+                    VStack {
+                        Spacer()
+                        Text("\(currentIndex + 1) / \(files.count)")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.6))
+                            .clipShape(Capsule())
+                            .padding(.bottom, 30)
+                    }
+                    .transition(.opacity)
+                }
             }
             .navigationTitle(currentFile?.name ?? "预览")
             .navigationBarTitleDisplayMode(.inline)
@@ -48,14 +80,25 @@ struct MediaPreviewContainerView: View {
                 }
                 
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    // 显示当前位置指示器
-                    Text("\(currentIndex + 1) / \(files.count)")
-                        .foregroundColor(.white.opacity(0.7))
-                        .font(.caption)
+                    // 🔥 优化保存按钮样式 - 只有一个圆形背景
+                    Button {
+                        saveCurrentFile()
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 18))
+                            .foregroundColor(.white)
+                    }
                 }
             }
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarBackground(Color.black.opacity(0.8), for: .navigationBar)
+        }
+        .alert("保存成功", isPresented: $showSaveSuccess) {
+            Button("好的", role: .cancel) { }
+        } message: {
+            if let file = currentFile {
+                Text("\(file.type == .video ? "视频" : "图片")已保存到相册")
+            }
         }
     }
     
@@ -64,6 +107,30 @@ struct MediaPreviewContainerView: View {
         guard currentIndex >= 0 && currentIndex < files.count else { return nil }
         return files[currentIndex]
     }
+    
+    /// 保存当前文件到相册
+    private func saveCurrentFile() {
+        guard let file = currentFile else { return }
+        
+        Task {
+            do {
+                let data = try await viewModel.loadFullImage(file: file)
+                await viewModel.saveToPhotoLibraryDirect(
+                    data: data,
+                    fileName: file.name,
+                    fileType: file.type
+                )
+                
+                if viewModel.errorMessage == nil {
+                    await MainActor.run {
+                        showSaveSuccess = true
+                    }
+                }
+            } catch {
+                print("❌ 保存失败: \(error)")
+            }
+        }
+    }
 }
 
 /// 单个媒体预览页面 - 封装 ImageDetailView 的核心内容
@@ -71,10 +138,13 @@ struct MediaPreviewPage: View {
     let file: FileSystemItem
     @ObservedObject var viewModel: ServerBrowserViewModel
     
+    /// 🔥 向外报告加载状态的回调
+    var onLoadingStateChanged: ((Bool) -> Void)?
+    
     @State private var fullImage: Image?
     @State private var videoURL: URL?
     @State private var player: AVPlayer?
-    @State private var isLoading = false
+    @State private var isLoadingInternal = false
     @State private var loadProgress: Double = 0.0
     @State private var loadSpeed: Double = 0.0
     @State private var loadedBytes: Int64 = 0
@@ -112,9 +182,6 @@ struct MediaPreviewPage: View {
             
             // 进度覆盖层
             progressOverlay
-            
-            // 🔥 保存按钮覆盖层（加载完成后显示）
-            saveButtonOverlay
         }
         .task {
             if file.type == .video {
@@ -122,6 +189,11 @@ struct MediaPreviewPage: View {
             } else {
                 await loadFullImage()
             }
+        }
+        .onAppear {
+            // 🔥 页面出现时，同步当前加载状态到外部
+            // 如果已加载完成，立即更新；如果还在加载，保持 true
+            onLoadingStateChanged?(!isLoadingComplete)
         }
         .onDisappear {
             cleanupResources()
@@ -144,7 +216,7 @@ struct MediaPreviewPage: View {
                 .onAppear {
                     player.play()
                 }
-        } else if isLoading {
+        } else if isLoadingInternal {
             Color.black.ignoresSafeArea()
         } else if let thumbnail = file.thumbnailImage {
             thumbnail
@@ -167,7 +239,7 @@ struct MediaPreviewPage: View {
                 // 正常状态：只支持缩放和双击，让 TabView 滑动正常工作
                 normalImageView(image: image)
             }
-        } else if isLoading {
+        } else if isLoadingInternal {
             VStack(spacing: 20) {
                 ProgressView("加载图片中...")
                     .foregroundColor(.white)
@@ -280,7 +352,7 @@ struct MediaPreviewPage: View {
     
     @ViewBuilder
     private var progressOverlay: some View {
-        if (downloadTask != nil && (downloadState == .downloading || downloadState == .paused)) || (isLoading && player == nil && file.type == .video) {
+        if (downloadTask != nil && (downloadState == .downloading || downloadState == .paused)) || (isLoadingInternal && player == nil && file.type == .video) {
             VStack {
                 Spacer()
                 VStack(alignment: .leading, spacing: 12) {
@@ -382,72 +454,19 @@ struct MediaPreviewPage: View {
         }
     }
     
-    // MARK: - 保存按钮覆盖层
-    
-    @ViewBuilder
-    private var saveButtonOverlay: some View {
-        // 🔥 只在加载完成且没有正在下载时显示保存按钮
-        if isLoadingComplete && (downloadTask == nil || downloadState == .completed) {
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    Button {
-                        saveToPhotos()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.title3)
-                            Text("保存到相册")
-                                .font(.subheadline.bold())
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .background(Color.blue)
-                        .cornerRadius(25)
-                        .shadow(color: .black.opacity(0.3), radius: 5, x: 0, y: 2)
-                    }
-                    Spacer()
-                }
-                .padding(.bottom, 50)
-            }
-        }
-    }
-    
-    // MARK: - 保存到相册
-    
-    private func saveToPhotos() {
-        Task {
-            do {
-                // 从缓存读取数据
-                let cachedData = try await viewModel.loadFullImage(file: file)
-                await viewModel.saveToPhotoLibraryDirect(
-                    data: cachedData,
-                    fileName: file.name,
-                    fileType: file.type
-                )
-                
-                if viewModel.errorMessage == nil {
-                    await MainActor.run {
-                        showSuccessAlert = true
-                    }
-                }
-            } catch {
-                print("❌ 保存失败: \(error)")
-            }
-        }
-    }
-    
     // MARK: - 加载方法
     
     private func loadFullImage() async {
-        isLoading = true
+        isLoadingInternal = true
+        onLoadingStateChanged?(true)  // 🔥 同步更新外部状态
         loadProgress = 0.0
         loadedBytes = 0
         totalBytes = 0
         loadSpeed = 0.0
-        defer { isLoading = false }
+        defer { 
+            isLoadingInternal = false
+            onLoadingStateChanged?(false)  // 🔥 同步更新外部状态
+        }
         
         do {
             let data = try await viewModel.loadFullImage(
@@ -473,30 +492,33 @@ struct MediaPreviewPage: View {
     
     private func loadVideo() async {
         await MainActor.run {
-            isLoading = true
+            isLoadingInternal = true
+            onLoadingStateChanged?(true)  // 🔥 同步更新外部状态
             loadProgress = 0.0
             loadedBytes = 0
             totalBytes = 0
             loadSpeed = 0.0
         }
         
-        defer {
-            Task { @MainActor in
-                if self.player == nil {
-                    self.isLoading = false
-                }
+        guard let root = viewModel.currentRoot else {
+            // 🔥 只有真正失败时才设置为 false
+            await MainActor.run {
+                isLoadingInternal = false
+                onLoadingStateChanged?(false)
             }
+            return
         }
-        
-        guard let root = viewModel.currentRoot else { return }
         
         let cacheKey = "\(root.id)_\(file.id)_full"
         if let cachedData = checkCacheOnly(cacheKey: cacheKey) {
             downloadManager.cleanupTaskCompletely(rootId: root.id, fileId: file.id)
             await createPlayerWithData(cachedData)
+            // 🔥 createPlayerWithData 内部会设置加载完成状态
             return
         }
         
+        // 🔥 启动断点续传下载，下载完成后会在 setupDownloadObservers 中更新状态
+        // 不要在这里设置 onLoadingStateChanged?(false)
         await MainActor.run {
             startResumableDownload()
         }
@@ -528,7 +550,8 @@ struct MediaPreviewPage: View {
                 if self.player == nil {
                     self.player = AVPlayer(url: tempURL)
                 }
-                self.isLoading = false
+                self.isLoadingInternal = false
+                self.onLoadingStateChanged?(false)  // 🔥 同步更新外部状态
                 self.loadProgress = 1.0
                 self.isLoadingComplete = true
             }
@@ -628,7 +651,8 @@ struct MediaPreviewPage: View {
                     }
                     
                     Task { @MainActor in
-                        self.isLoading = false
+                        self.isLoadingInternal = false
+                        self.onLoadingStateChanged?(false)  // 🔥 同步更新外部状态
                         self.isLoadingComplete = true
                     }
                     
@@ -639,7 +663,8 @@ struct MediaPreviewPage: View {
                     }
                 } else if case .failed(_) = state {
                     Task { @MainActor in
-                        self.isLoading = false
+                        self.isLoadingInternal = false
+                        self.onLoadingStateChanged?(false)  // 🔥 同步更新外部状态
                     }
                 }
             }
