@@ -35,8 +35,8 @@ struct ServerSelectionView: View {
                                 serverDiscovery.startScanning(mode: .full, currentServerHost: serverHost)
                             }) {
                                 HStack {
-                                    Image(systemName: "arrow.clockwise")
-                                    Text("扫描整个子网")
+                                    Image(systemName: "magnifyingglass")
+                                    Text("搜寻服务器")
                                 }
                                 .font(.headline)
                                 .foregroundColor(.white)
@@ -48,7 +48,7 @@ struct ServerSelectionView: View {
                             .padding(.horizontal, 24)
                             
                             // 提示信息
-                            Text("根据子网掩码扫描整个子网内的所有设备")
+                            Text("在当前局域网内搜寻可用的服务器")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .padding(.horizontal, 24)
@@ -135,23 +135,39 @@ struct ServerSelectionView: View {
                             
                             // IP和端口输入
                             HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     Text("IP地址")
-                                        .font(.caption)
+                                        .font(.subheadline)
                                         .foregroundColor(.secondary)
                                     TextField("192.168.1.100", text: $manualIP)
-                                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                                        .font(.body)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 14)
+                                        .background(Color(.systemGray6))
+                                        .cornerRadius(10)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(Color(.systemGray4), lineWidth: 1)
+                                        )
                                         .keyboardType(.decimalPad)
                                 }
                                 
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     Text("端口")
-                                        .font(.caption)
+                                        .font(.subheadline)
                                         .foregroundColor(.secondary)
                                     TextField("49153", text: $manualPort)
-                                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                                        .font(.body)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 14)
+                                        .background(Color(.systemGray6))
+                                        .cornerRadius(10)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(Color(.systemGray4), lineWidth: 1)
+                                        )
                                         .keyboardType(.numberPad)
-                                        .frame(width: 80)
+                                        .frame(width: 100)
                                 }
                             }
                             .toolbar {
@@ -169,30 +185,62 @@ struct ServerSelectionView: View {
                                 hideKeyboard()
                                 testConnection()
                             }) {
-                                HStack {
+                                HStack(spacing: 10) {
                                     if isTesting {
                                         ProgressView()
-                                            .scaleEffect(0.8)
+                                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                            .scaleEffect(0.9)
                                     } else {
-                                        Image(systemName: "link")
+                                        Image(systemName: "antenna.radiowaves.left.and.right")
+                                            .font(.system(size: 16, weight: .semibold))
                                     }
-                                    Text(isTesting ? "测试中..." : "测试连接")
+                                    Text(isTesting ? "正在测试..." : "测试连接")
+                                        .font(.system(size: 16, weight: .semibold))
                                 }
-                                .font(.subheadline)
                                 .foregroundColor(.white)
-                                .padding(.vertical, 12)
-                                .padding(.horizontal, 24)
-                                .background(isTesting ? Color.gray : Color.orange)
-                                .cornerRadius(10)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 16)
+                                .background(
+                                    LinearGradient(
+                                        colors: isTesting 
+                                            ? [Color.gray, Color.gray.opacity(0.8)]
+                                            : [Color.orange, Color.orange.opacity(0.85)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .cornerRadius(12)
+                                .shadow(color: isTesting ? .clear : Color.orange.opacity(0.3), radius: 8, x: 0, y: 4)
                             }
                             .disabled(isTesting)
+                            .padding(.horizontal, 24)
+                            .padding(.top, 8)
                             
                             // 测试结果
                             if !testResult.isEmpty {
-                                Text(testResult)
-                                    .font(.subheadline)
-                                    .foregroundColor(testResult.contains("成功") ? .green : .red)
-                                    .padding(.horizontal, 24)
+                                HStack(spacing: 8) {
+                                    Image(systemName: testResult.contains("成功") ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundColor(testResult.contains("成功") ? .green : .red)
+                                    Text(testResult)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .padding()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(testResult.contains("成功") 
+                                            ? Color.green.opacity(0.1) 
+                                            : Color.red.opacity(0.1))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(testResult.contains("成功") 
+                                            ? Color.green.opacity(0.3) 
+                                            : Color.red.opacity(0.3), lineWidth: 1)
+                                )
+                                .padding(.horizontal, 24)
                             }
                             
                             // 确认按钮（测试成功后显示）
@@ -200,16 +248,24 @@ struct ServerSelectionView: View {
                                 Button(action: {
                                     confirmAndClose()
                                 }) {
-                                    HStack {
+                                    HStack(spacing: 10) {
                                         Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 18, weight: .semibold))
                                         Text("使用该服务器")
+                                            .font(.system(size: 17, weight: .semibold))
                                     }
-                                    .font(.headline)
                                     .foregroundColor(.white)
-                                    .padding()
                                     .frame(maxWidth: .infinity)
-                                    .background(Color.green)
+                                    .padding(.vertical, 16)
+                                    .background(
+                                        LinearGradient(
+                                            colors: [Color.green, Color.green.opacity(0.85)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
                                     .cornerRadius(12)
+                                    .shadow(color: Color.green.opacity(0.3), radius: 8, x: 0, y: 4)
                                 }
                                 .padding(.horizontal, 24)
                             }
@@ -375,13 +431,16 @@ struct ServerSelectionView: View {
             serverDiscovery.stopScanning()
         }
         
+        // 获取服务器显示名称（优先使用用户名，否则使用 IP）
+        let serverDisplayName = selectedServer?.userName ?? manualIP
+        
         // 根据模式决定是否触发上传
         if triggerUpload {
             shouldStartUpload = true
-            toastMessage = "开始上传到 \(manualIP)"
+            toastMessage = "开始上传到 \(serverDisplayName)"
             print("🚀 手动配置服务器，触发上传并显示Toast")
         } else {
-            toastMessage = "已连接到 \(manualIP)"
+            toastMessage = "已连接到 \(serverDisplayName)"
             print("🌐 浏览模式：手动配置服务器，不触发上传")
         }
         

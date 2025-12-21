@@ -6,7 +6,8 @@ import AVKit
 struct CacheManagementView: View {
     @StateObject private var viewModel = CacheManagementViewModel()
     @Environment(\.dismiss) private var dismiss
-    @State private var showingClearAlert = false
+    @State private var showingClearMemoryAlert = false  // 内存缓存确认
+    @State private var showingClearAllAlert = false     // 所有缓存确认
     
     var body: some View {
         NavigationView {
@@ -58,8 +59,7 @@ struct CacheManagementView: View {
                 // 缓存管理
                 Section(header: Text("缓存管理")) {
                     Button(action: {
-                        ThumbnailCache.shared.clearCache()
-                        viewModel.refreshCacheInfo()
+                        showingClearMemoryAlert = true
                     }) {
                         HStack {
                             Label("清除内存缓存", systemImage: "trash")
@@ -69,7 +69,7 @@ struct CacheManagementView: View {
                     }
                     
                     Button(action: {
-                        showingClearAlert = true
+                        showingClearAllAlert = true
                     }) {
                         HStack {
                             Label("清除所有缓存", systemImage: "trash.fill")
@@ -115,7 +115,16 @@ struct CacheManagementView: View {
                     }
                 }
             }
-            .alert("确认清除缓存", isPresented: $showingClearAlert) {
+            .alert("确认清除内存缓存", isPresented: $showingClearMemoryAlert) {
+                Button("取消", role: .cancel) {}
+                Button("清除", role: .destructive) {
+                    ThumbnailCache.shared.clearCache()
+                    viewModel.refreshCacheInfo()
+                }
+            } message: {
+                Text("这将清除内存中的缩略图缓存。App 重启后会自动失效，通常不需要手动清除。")
+            }
+            .alert("确认清除所有缓存", isPresented: $showingClearAllAlert) {
                 Button("取消", role: .cancel) {}
                 Button("清除", role: .destructive) {
                     viewModel.clearAllCache()
@@ -260,7 +269,10 @@ struct CachedImagesBrowserView: View {
             viewModel.loadImages()
         }
         .sheet(item: $selectedImage) { imageInfo in
-            CachedImageDetailView(imageInfo: imageInfo)
+            CachedImageDetailView(imageInfo: imageInfo) {
+                // 删除回调：刷新列表
+                viewModel.loadImages()
+            }
         }
     }
 }
@@ -346,6 +358,7 @@ class CachedImagesBrowserViewModel: ObservableObject {
 struct CachedImageCell: View {
     let imageInfo: CachedImageInfo
     @State private var image: UIImage?
+    @State private var isLoading = true
     
     var body: some View {
         VStack(spacing: 4) {
@@ -355,20 +368,20 @@ struct CachedImageCell: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
-                    } else if imageInfo.isVideo {
-                        // 视频显示默认图标
-                        Rectangle()
-                            .fill(Color.gray.opacity(0.3))
-                            .overlay(
-                                Image(systemName: "video.fill")
-                                    .font(.largeTitle)
-                                    .foregroundColor(.white)
-                            )
-                    } else {
+                    } else if isLoading {
                         Rectangle()
                             .fill(Color.gray.opacity(0.2))
                             .overlay(
                                 ProgressView()
+                            )
+                    } else {
+                        // 加载失败时显示默认图标
+                        Rectangle()
+                            .fill(Color.gray.opacity(0.3))
+                            .overlay(
+                                Image(systemName: imageInfo.isVideo ? "video.fill" : "photo")
+                                    .font(.largeTitle)
+                                    .foregroundColor(.white)
                             )
                     }
                 }
@@ -405,20 +418,62 @@ struct CachedImageCell: View {
             }
         }
         .onAppear {
-            if !imageInfo.isVideo {
-                loadImage()
+            loadThumbnail()
+        }
+    }
+    
+    private func loadThumbnail() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var loadedImage: UIImage?
+            
+            if imageInfo.isVideo {
+                // 视频：提取第一帧作为缩略图
+                loadedImage = extractVideoThumbnail()
+            } else {
+                // 图片：直接加载
+                if let data = try? Data(contentsOf: imageInfo.fileURL) {
+                    loadedImage = UIImage(data: data)
+                }
+            }
+            
+            DispatchQueue.main.async {
+                self.image = loadedImage
+                self.isLoading = false
             }
         }
     }
     
-    private func loadImage() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let data = try? Data(contentsOf: imageInfo.fileURL),
-               let uiImage = UIImage(data: data) {
-                DispatchQueue.main.async {
-                    self.image = uiImage
-                }
-            }
+    /// 从视频文件提取缩略图
+    private func extractVideoThumbnail() -> UIImage? {
+        // 视频缓存是 .dat 文件，需要先复制到临时目录并添加正确扩展名
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mp4")
+        
+        defer {
+            // 清理临时文件
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        
+        do {
+            // 复制视频数据到临时文件
+            let data = try Data(contentsOf: imageInfo.fileURL)
+            try data.write(to: tempURL)
+            
+            // 使用 AVAssetImageGenerator 提取缩略图
+            let asset = AVAsset(url: tempURL)
+            let imageGenerator = AVAssetImageGenerator(asset: asset)
+            imageGenerator.appliesPreferredTrackTransform = true // 自动修正方向
+            imageGenerator.maximumSize = CGSize(width: 200, height: 200) // 限制尺寸
+            
+            // 提取第一帧（0秒位置）
+            let time = CMTime(seconds: 0, preferredTimescale: 600)
+            let cgImage = try imageGenerator.copyCGImage(at: time, actualTime: nil)
+            
+            return UIImage(cgImage: cgImage)
+        } catch {
+            print("❌ 提取视频缩略图失败: \(error.localizedDescription)")
+            return nil
         }
     }
 }
@@ -426,6 +481,8 @@ struct CachedImageCell: View {
 /// 缓存图片详情视图
 struct CachedImageDetailView: View {
     let imageInfo: CachedImageInfo
+    var onDelete: (() -> Void)?  // 删除回调
+    
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var videoURL: URL?
@@ -638,6 +695,9 @@ struct CachedImageDetailView: View {
         
         // 清理临时视频文件
         cleanupTempVideo()
+        
+        // 通知父视图刷新列表
+        onDelete?()
         
         dismiss()
     }

@@ -5,21 +5,32 @@ struct MediaSectionView: View {
     let viewModel: ServerBrowserViewModel
     let onSelectFile: (FileSystemItem) -> Void
     
-    private let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible())
-    ]
+    // 使用固定尺寸的列，间距为 1（类似系统相册的紧凑布局）
+    private let spacing: CGFloat = 1
+    private let columnCount: CGFloat = 3
+    
+    // 计算每个单元格的尺寸（正方形）
+    private var cellSize: CGFloat {
+        // 屏幕宽度减去列间距，再除以列数
+        let totalSpacing = spacing * (columnCount - 1)
+        return floor((UIScreen.main.bounds.width - totalSpacing) / columnCount)
+    }
+    
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.fixed(cellSize), spacing: spacing), count: Int(columnCount))
+    }
     
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
+            // 标题（保留水平 padding）
             Text("图片和视频 (\(files.count))")
                 .font(.headline)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 16)
             
-            LazyVGrid(columns: columns, spacing: 8) {
+            // 网格（铺满屏幕宽度）
+            LazyVGrid(columns: columns, spacing: spacing) {
                 ForEach(files) { file in
-                    MediaCard(file: file, viewModel: viewModel)
+                    MediaCard(file: file, viewModel: viewModel, size: cellSize)
                         .onTapGesture {
                             onSelectFile(file)
                         }
@@ -32,65 +43,73 @@ struct MediaSectionView: View {
 struct MediaCard: View {
     let file: FileSystemItem
     let viewModel: ServerBrowserViewModel
+    let size: CGFloat
     
     var body: some View {
         ZStack {
-            // 缩略图
+            // 缩略图（服务端已返回正方形，直接显示）
             if let thumbnail = file.thumbnailImage {
                 thumbnail
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipped()
             } else if file.isLoading {
+                Color.gray.opacity(0.15)
                 ProgressView()
+                    .tint(.gray)
             } else {
-                Color.gray.opacity(0.2)
+                Color.gray.opacity(0.15)
                 Image(systemName: file.typeIcon)
-                    .font(.largeTitle)
-                    .foregroundColor(.gray)
+                    .font(.title)
+                    .foregroundColor(.gray.opacity(0.5))
             }
             
-            // 视频标记
+            // 视频标记 - 左下角
             if file.type == .video {
                 VStack {
                     Spacer()
                     HStack {
-                        Image(systemName: "play.fill")
-                            .font(.caption)
-                        if let duration = file.duration {
-                            Text(formatDuration(duration))
-                                .font(.caption)
+                        HStack(spacing: 2) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10))
+                            if let duration = file.duration {
+                                Text(formatDuration(duration))
+                                    .font(.system(size: 10, weight: .medium))
+                            }
                         }
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.65))
+                        .foregroundColor(.white)
+                        .cornerRadius(3)
+                        Spacer()
                     }
-                    .padding(4)
-                    .background(Color.black.opacity(0.6))
-                    .foregroundColor(.white)
-                    .cornerRadius(4)
                     .padding(4)
                 }
             }
             
-            // Live Photo标记
+            // Live Photo标记 - 右上角
             if file.type == .livePhoto {
                 VStack {
                     HStack {
                         Spacer()
                         Image(systemName: "livephoto")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .padding(4)
-                            .background(Color.black.opacity(0.6))
+                            .background(Color.black.opacity(0.65))
                             .foregroundColor(.white)
-                            .cornerRadius(4)
+                            .cornerRadius(3)
                             .padding(4)
                     }
                     Spacer()
                 }
             }
         }
-        .frame(height: 120)
+        .frame(width: size, height: size)
         .clipped()
-        .cornerRadius(8)
+        .contentShape(Rectangle())
         .onAppear {
-            // 🆕 懒加载：只在卡片出现时才加载缩略图
             viewModel.loadThumbnailForFile(file)
         }
     }

@@ -21,8 +21,8 @@ struct FolderBrowserView: View {
                 
                 // 内容区域
                 ScrollView {
-                    LazyVStack(spacing: 20, pinnedViews: []) {
-                        // 文件夹区域
+                    LazyVStack(spacing: 16, pinnedViews: []) {
+                        // 文件夹区域（保留水平 padding）
                         if !viewModel.folders.isEmpty {
                             FolderSectionView(
                                 folders: viewModel.folders,
@@ -30,9 +30,10 @@ struct FolderBrowserView: View {
                                     viewModel.enterFolder(folder)
                                 }
                             )
+                            .padding(.horizontal)
                         }
                         
-                        // 文件区域
+                        // 文件区域（铺满屏幕宽度，类似系统相册）
                         if !viewModel.files.isEmpty {
                             MediaSectionView(
                                 files: viewModel.files,
@@ -49,7 +50,7 @@ struct FolderBrowserView: View {
                                 .padding(.top, 100)
                         }
                     }
-                    .padding()
+                    .padding(.vertical)
                 }
                 .refreshable {
                     await viewModel.refresh()
