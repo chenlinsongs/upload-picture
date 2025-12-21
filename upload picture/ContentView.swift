@@ -2230,7 +2230,8 @@ struct ContentView: View {
                                 
                             case .video:
                                 if let url = uploadItem.url {
-                                    try await self.uploadSingleVideo(url: url, fileName: uploadItem.fileName, creationDate: uploadItem.creationDate, asset: uploadItem.asset) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
+                                    // 🔥 使用断点续传方式上传视频
+                                    try await self.uploadSingleVideoResumable(url: url, fileName: uploadItem.fileName, creationDate: uploadItem.creationDate, asset: uploadItem.asset) { progress, speed, uploadedSize, totalSize, estimatedTime, elapsedTime in
                                         Task { @MainActor in
                                             self.mediaItems[index].uploadProgress = progress
                                             self.mediaItems[index].uploadSpeed = speed
@@ -2613,7 +2614,132 @@ struct ContentView: View {
         print("✅ 上传图片成功: \(actualFileName)")
     }
     
-    // 上传单个视频（流式上传版本 - 避免内存溢出）
+    // MARK: - 断点续传上传视频
+    
+    /// 使用断点续传方式上传视频
+    /// - Parameters:
+    ///   - url: 视频文件路径
+    ///   - fileName: 文件名（可选）
+    ///   - creationDate: 创建时间（可选）
+    ///   - asset: PHAsset 引用（用于获取 localIdentifier）
+    ///   - progressHandler: 进度回调
+    private func uploadSingleVideoResumable(url: URL, fileName: String? = nil, creationDate: Date? = nil, asset: PHAsset? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
+        // 检查文件是否存在
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw URLError(.fileDoesNotExist)
+        }
+        
+        // 获取文件信息
+        let actualFileName = fileName ?? url.lastPathComponent
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let fileSize = (attrs[.size] as? Int64) ?? 0
+        
+        print("📤 [断点续传] 准备上传视频: \(actualFileName)")
+        print("   文件大小: \(formatBytes(fileSize))")
+        
+        // 获取 assetId（用于断点续传识别）
+        let assetId: String
+        if let asset = asset {
+            assetId = asset.localIdentifier
+            print("   assetId: \(assetId)")
+        } else {
+            // 非 PHAsset 文件，使用文件名+大小+修改时间生成唯一ID
+            let modDate = (attrs[.modificationDate] as? Date) ?? Date()
+            assetId = "\(actualFileName)_\(fileSize)_\(Int(modDate.timeIntervalSince1970))"
+            print("   生成 assetId: \(assetId)")
+        }
+        
+        // 🔑 提取完整的视频元数据
+        let completeMetadata = await VideoMetadataHelper.extractCompleteMetadata(from: url, asset: asset)
+        var metadataJSON: String? = nil
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonData = try encoder.encode(completeMetadata)
+            metadataJSON = String(data: jsonData, encoding: .utf8)
+        } catch {
+            print("⚠️ 无法序列化元数据: \(error)")
+        }
+        
+        // 确定 Content-Type
+        let fileExtension = (actualFileName as NSString).pathExtension.lowercased()
+        let contentType: String
+        switch fileExtension {
+        case "mov": contentType = "video/quicktime"
+        case "mp4": contentType = "video/mp4"
+        case "m4v": contentType = "video/x-m4v"
+        default: contentType = "video/quicktime"
+        }
+        
+        // 配置断点续传管理器
+        guard !serverHost.isEmpty else {
+            throw NSError(domain: "UploadError", code: -1, 
+                         userInfo: [NSLocalizedDescriptionKey: "服务器未配置"])
+        }
+        
+        let baseURL = URL(string: "http://\(serverHost):\(serverPort)")!
+        ResumableUploadManager.shared.configure(baseURL: baseURL)
+        
+        // 开始上传
+        let startTime = Date()
+        var lastReportedProgress: Double = 0
+        
+        // 监听上传进度
+        let uploadManager = ResumableUploadManager.shared
+        
+        // 使用 Combine 监听进度变化
+        let progressTask = Task { @MainActor in
+            var lastUpdateTime = Date()
+            
+            while !Task.isCancelled {
+                let progress = uploadManager.uploadProgress
+                let speed = uploadManager.uploadSpeed
+                let uploaded = uploadManager.uploadedSize
+                let total = uploadManager.totalSize
+                let estimated = uploadManager.estimatedTime
+                
+                // 只在进度变化时回调
+                if progress != lastReportedProgress {
+                    lastReportedProgress = progress
+                    let elapsed = formatTimeInterval(Date().timeIntervalSince(startTime))
+                    progressHandler?(progress, speed, uploaded, total, estimated, elapsed)
+                    lastUpdateTime = Date()
+                }
+                
+                // 上传完成时退出
+                if uploadManager.status == .completed || 
+                   uploadManager.status == .failed || 
+                   uploadManager.status == .cancelled {
+                    break
+                }
+                
+                try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
+            }
+        }
+        
+        defer {
+            progressTask.cancel()
+        }
+        
+        // 执行断点续传上传
+        let success = try await uploadManager.uploadVideoFile(
+            fileURL: url,
+            assetId: assetId,
+            fileName: actualFileName,
+            fileSize: fileSize,
+            contentType: contentType,
+            metadata: metadataJSON
+        )
+        
+        if success {
+            print("✅ [断点续传] 视频上传成功: \(actualFileName)")
+        } else {
+            throw NSError(domain: "UploadError", code: -1, 
+                         userInfo: [NSLocalizedDescriptionKey: "断点续传上传失败"])
+        }
+    }
+    
+    // 上传单个视频（流式上传版本 - 避免内存溢出）【备用：非断点续传】
     private func uploadSingleVideo(url: URL, fileName: String? = nil, creationDate: Date? = nil, asset: PHAsset? = nil, progressHandler: ((Double, String, String, String, String, String) -> Void)? = nil) async throws {
         // 检查文件是否存在
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -3064,8 +3190,8 @@ struct ContentView: View {
         elapsedTime = ""
         
         do {
-            // 使用流式上传（避免内存溢出）
-            try await uploadSingleVideo(url: videoURL, fileName: filename) { progress, speed, uploaded, total, estimatedTime, elapsed in
+            // 🔥 使用断点续传方式上传（支持网络中断后继续）
+            try await uploadSingleVideoResumable(url: videoURL, fileName: filename, asset: selectedAsset) { progress, speed, uploaded, total, estimatedTime, elapsed in
                 Task { @MainActor in
                     self.uploadProgress = progress
                     self.uploadSpeed = speed
@@ -3078,7 +3204,7 @@ struct ContentView: View {
             
             // 上传完成
             uploadProgress = 1.0
-            print("✅ 视频上传成功（流式上传）")
+            print("✅ 视频上传成功（断点续传）")
             uploadStatus = "✅ 视频上传成功！"
             
             // 2秒后隐藏进度条
