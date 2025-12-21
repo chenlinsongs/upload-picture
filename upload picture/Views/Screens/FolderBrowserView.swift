@@ -91,8 +91,13 @@ struct FolderBrowserView: View {
                 }
             }
         }
-        .sheet(item: $viewModel.selectedFile) { file in
-            ImageDetailView(file: file, viewModel: viewModel)
+        .sheet(item: $viewModel.selectedFile) { _ in
+            // 🆕 使用新的容器视图，支持左右滑动切换图片/视频
+            MediaPreviewContainerView(
+                viewModel: viewModel,
+                files: viewModel.files,
+                initialIndex: viewModel.selectedFileIndex
+            )
         }
     }
 }

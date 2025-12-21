@@ -22,6 +22,7 @@ class ServerBrowserViewModel: ObservableObject {
     // UI 状态
     @Published var showSearch: Bool = false
     @Published var selectedFile: FileSystemItem?
+    @Published var selectedFileIndex: Int = 0  // 🆕 选中文件的索引（用于滑动预览）
     
     // MARK: - Private Properties
     
@@ -348,6 +349,10 @@ class ServerBrowserViewModel: ObservableObject {
     // MARK: - 文件操作
     
     func previewFile(_ file: FileSystemItem) {
+        // 🆕 记录选中文件在 files 数组中的索引
+        if let index = files.firstIndex(where: { $0.id == file.id }) {
+            selectedFileIndex = index
+        }
         selectedFile = file
     }
     

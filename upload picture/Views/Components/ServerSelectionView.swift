@@ -400,12 +400,15 @@ struct ServerSelectionView: View {
                     isTesting = false
                     showConfirmButton = true
                     
-                    // 保存服务器信息
+                    // 🔥 保存服务器信息，使用用户输入的 IP 而不是服务器返回的 IP
+                    // 这对于 VPN 场景很重要：用户输入 VPN IP，但服务器返回的是内网 IP
                     var manualServerInfo = serverInfo
+                    manualServerInfo.ipAddress = manualIP  // 🔥 使用用户输入的 IP
                     manualServerInfo.port = manualPort
                     selectedServer = manualServerInfo
                     
                     print("✅ 测试成功，显示确认按钮")
+                    print("📡 使用用户输入的 IP: \(manualIP):\(manualPort)")
                 }
             } else {
                 await MainActor.run {

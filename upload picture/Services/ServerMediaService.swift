@@ -26,22 +26,55 @@ class ServerMediaService {
     /// 获取所有媒体根目录
     func fetchMediaRoots() async throws -> [MediaRoot] {
         let url = URL(string: "\(baseURL)/image/roots")!
-        let (data, response) = try await urlSession.data(from: url)
         
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            throw ServiceError.invalidResponse
+        // 🔥 打印请求信息
+        print("═══════════════════════════════════════════════════════")
+        print("📡 请求根目录列表")
+        print("   URL: \(url.absoluteString)")
+        print("   Method: GET")
+        print("═══════════════════════════════════════════════════════")
+        
+        do {
+            let (data, response) = try await urlSession.data(from: url)
+            
+            // 🔥 打印响应信息
+            if let httpResponse = response as? HTTPURLResponse {
+                print("📥 收到响应")
+                print("   状态码: \(httpResponse.statusCode)")
+                print("   Headers: \(httpResponse.allHeaderFields)")
+            }
+            
+            // 🔥 打印响应体
+            if let responseString = String(data: data, encoding: .utf8) {
+                print("   响应体: \(responseString.prefix(2000))") // 限制长度避免日志过长
+            }
+            print("═══════════════════════════════════════════════════════")
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
+                print("❌ 请求失败: HTTP 状态码不是 200")
+                throw ServiceError.invalidResponse
+            }
+            
+            let decoder = JSONDecoder()
+            let apiResponse = try decoder.decode(RootsResponse.self, from: data)
+            
+            guard apiResponse.success else {
+                print("❌ 服务器返回错误: \(apiResponse.error ?? "Unknown error")")
+                throw ServiceError.serverError(apiResponse.error ?? "Unknown error")
+            }
+            
+            print("✅ 成功获取 \(apiResponse.data.roots.count) 个根目录")
+            return apiResponse.data.roots
+            
+        } catch let error as DecodingError {
+            print("❌ JSON 解析失败: \(error)")
+            throw error
+        } catch {
+            print("❌ 网络请求失败: \(error.localizedDescription)")
+            print("   错误详情: \(error)")
+            throw error
         }
-        
-        let decoder = JSONDecoder()
-        // 不需要设置日期策略，因为我们使用Int64时间戳
-        let apiResponse = try decoder.decode(RootsResponse.self, from: data)
-        
-        guard apiResponse.success else {
-            throw ServiceError.serverError(apiResponse.error ?? "Unknown error")
-        }
-        
-        return apiResponse.data.roots
     }
     
     // MARK: - 文件浏览
@@ -59,22 +92,82 @@ class ServerMediaService {
             URLQueryItem(name: "path", value: path)
         ]
         
-        let (data, response) = try await urlSession.data(from: components.url!)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
+        guard let url = components.url else {
+            print("❌ URL 构建失败")
             throw ServiceError.invalidResponse
         }
         
-        let decoder = JSONDecoder()
-        // 不需要设置日期策略，因为我们使用Int64时间戳
-        let apiResponse = try decoder.decode(BrowseResponse.self, from: data)
+        // 🔥 打印请求信息
+        print("═══════════════════════════════════════════════════════")
+        print("📡 浏览文件夹")
+        print("   URL: \(url.absoluteString)")
+        print("   Method: GET")
+        print("   rootId: \(rootId)")
+        print("   path: \(path)")
+        print("═══════════════════════════════════════════════════════")
         
-        guard apiResponse.success else {
-            throw ServiceError.serverError(apiResponse.error ?? "Unknown error")
+        do {
+            let (data, response) = try await urlSession.data(from: url)
+            
+            // 🔥 打印响应信息
+            if let httpResponse = response as? HTTPURLResponse {
+                print("📥 收到响应")
+                print("   状态码: \(httpResponse.statusCode)")
+                print("   Content-Type: \(httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "未知")")
+                print("   Content-Length: \(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "未知")")
+            }
+            
+            // 🔥 打印响应体（限制长度）
+            if let responseString = String(data: data, encoding: .utf8) {
+                let truncated = responseString.count > 2000 ? "\(responseString.prefix(2000))... (截断)" : responseString
+                print("   响应体: \(truncated)")
+            } else {
+                print("   响应体: (无法解码为字符串, 大小: \(data.count) bytes)")
+            }
+            print("═══════════════════════════════════════════════════════")
+            
+            guard let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                print("❌ 请求失败: HTTP 状态码 \(statusCode)")
+                throw ServiceError.invalidResponse
+            }
+            
+            let decoder = JSONDecoder()
+            let apiResponse = try decoder.decode(BrowseResponse.self, from: data)
+            
+            guard apiResponse.success else {
+                print("❌ 服务器返回错误: \(apiResponse.error ?? "Unknown error")")
+                throw ServiceError.serverError(apiResponse.error ?? "Unknown error")
+            }
+            
+            print("✅ 成功获取文件列表: \(apiResponse.data.items.count) 个项目")
+            return apiResponse.data
+            
+        } catch let error as DecodingError {
+            print("❌ JSON 解析失败:")
+            switch error {
+            case .keyNotFound(let key, let context):
+                print("   缺少键: \(key.stringValue)")
+                print("   路径: \(context.codingPath.map { $0.stringValue }.joined(separator: " -> "))")
+            case .typeMismatch(let type, let context):
+                print("   类型不匹配: 期望 \(type)")
+                print("   路径: \(context.codingPath.map { $0.stringValue }.joined(separator: " -> "))")
+            case .valueNotFound(let type, let context):
+                print("   值为空: \(type)")
+                print("   路径: \(context.codingPath.map { $0.stringValue }.joined(separator: " -> "))")
+            case .dataCorrupted(let context):
+                print("   数据损坏: \(context.debugDescription)")
+            @unknown default:
+                print("   未知解析错误: \(error)")
+            }
+            throw error
+        } catch {
+            print("❌ 网络请求失败: \(error.localizedDescription)")
+            print("   错误类型: \(type(of: error))")
+            print("   错误详情: \(error)")
+            throw error
         }
-        
-        return apiResponse.data
     }
     
     // MARK: - 图片加载

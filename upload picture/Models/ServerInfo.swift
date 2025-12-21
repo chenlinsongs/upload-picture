@@ -8,7 +8,7 @@ struct ServerInfo: Codable, Identifiable, Equatable {
     let computerName: String
     let success: Bool
     let osArch: String
-    let ipAddress: String
+    var ipAddress: String  // 🔥 改为 var，支持 VPN 场景下使用用户输入的 IP
     let osName: String
     let userName: String
     let timestamp: Int64
