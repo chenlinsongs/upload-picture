@@ -3228,17 +3228,17 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showBrowserServerSelection) {
-            // 🆕 使用统一的 ServerSelectionView，设置 triggerUpload: false
+            // 🆕 使用统一的 ServerSelectionView
+            // 注意：浏览模式下选择服务器后不需要触发上传，由 shouldStartUpload 控制
             ServerSelectionView(
                 serverDiscovery: serverDiscovery,
                 selectedServer: $selectedServer,
                 serverHost: $serverHost,
                 serverPort: $serverPort,
                 isPresented: $showBrowserServerSelection,
-                shouldStartUpload: $shouldStartUpload,
+                shouldStartUpload: .constant(false),  // 🔑 关键：浏览模式不触发上传
                 showToast: $showToast,
-                toastMessage: $toastMessage,
-                triggerUpload: false  // 🔑 关键：浏览模式不触发上传
+                toastMessage: $toastMessage
             )
         }
     }

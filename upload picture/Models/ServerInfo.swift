@@ -1,44 +1,72 @@
 import Foundation
 
 // MARK: - 服务器信息模型
-struct ServerInfo: Codable, Identifiable, Equatable {
-    let hostName: String
-    let userHome: String
-    let osVersion: String
-    let computerName: String
-    let success: Bool
-    let osArch: String
-    var ipAddress: String  // 🔥 改为 var，支持 VPN 场景下使用用户输入的 IP
-    let osName: String
-    let userName: String
-    let timestamp: Int64
+struct ServerInfo: Identifiable, Codable, Hashable {
+    // 服务器唯一标识（通常是 MAC 地址或其他唯一ID）
+    var id: String
     
-    var id: String { ipAddress }
-    var port: String = ""  // 用于存储发现的端口（不参与JSON解析）
+    // IP 地址
+    var ipAddress: String
     
-    // 自定义编码键，排除port字段
-    enum CodingKeys: String, CodingKey {
-        case hostName
-        case userHome
-        case osVersion
-        case computerName
-        case success
-        case osArch
-        case ipAddress
-        case osName
-        case userName
-        case timestamp
+    // 端口号（解码后需要手动设置）
+    var port: String
+    
+    // 电脑名称
+    var computerName: String
+    
+    // 用户名
+    var userName: String
+    
+    // 显示名称（组合计算属性）
+    var displayName: String {
+        if userName.isEmpty {
+            return computerName
+        }
+        return "\(userName) 的 \(computerName)"
     }
     
-    // 显示名称
-    var displayName: String {
-        return "\(computerName) (\(ipAddress):\(port))"
+    // 自定义 CodingKeys 以匹配服务器返回的 JSON 字段名
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ipAddress
+        case port
+        case computerName
+        case userName
+    }
+    
+    // 自定义解码器，处理可选字段
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        
+        // id 可能来自服务器，也可能需要生成
+        if let decodedId = try? container.decode(String.self, forKey: .id) {
+            self.id = decodedId
+        } else {
+            self.id = UUID().uuidString
+        }
+        
+        self.ipAddress = try container.decodeIfPresent(String.self, forKey: .ipAddress) ?? ""
+        self.port = try container.decodeIfPresent(String.self, forKey: .port) ?? "49153"
+        self.computerName = try container.decodeIfPresent(String.self, forKey: .computerName) ?? "未知电脑"
+        self.userName = try container.decodeIfPresent(String.self, forKey: .userName) ?? ""
+    }
+    
+    // 手动初始化器
+    init(id: String = UUID().uuidString, ipAddress: String, port: String = "49153", computerName: String = "未知电脑", userName: String = "") {
+        self.id = id
+        self.ipAddress = ipAddress
+        self.port = port
+        self.computerName = computerName
+        self.userName = userName
+    }
+    
+    // Hashable 实现
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(port)
     }
     
     static func == (lhs: ServerInfo, rhs: ServerInfo) -> Bool {
-        return lhs.ipAddress == rhs.ipAddress && lhs.port == rhs.port
+        return lhs.id == rhs.id && lhs.port == rhs.port
     }
 }
-
-
-

@@ -471,7 +471,7 @@ struct ImageDetailView: View {
     /// 只检查缓存（不下载）
     private func checkCacheOnly(cacheKey: String) -> Data? {
         // 只检查 ServerMediaCache，不触发网络请求
-        return viewModel.cacheManager.getFullImage(for: cacheKey)
+        return viewModel.getCachedFullImage(for: cacheKey)
     }
     
     /// 从缓存加载视频（下载完成后调用）
@@ -560,7 +560,7 @@ struct ImageDetailView: View {
         lastPrintedProgress = -1  // 重置打印状态
         
         // 获取服务器 URL
-        let baseURL = "http://\(viewModel.mediaService.serverIP):\(viewModel.mediaService.serverPort)"
+        let baseURL = viewModel.serverBaseURL
         print("🔹 服务器 URL: \(baseURL)")
         
         // 创建或获取下载任务
@@ -667,7 +667,7 @@ struct ImageDetailView: View {
                     if let data = task.downloadedData,
                        let root = self.viewModel.currentRoot {
                         let cacheKey = "\(root.id)_\(self.file.id)_full"
-                        self.viewModel.cacheManager.cacheFullImage(data, for: cacheKey)
+                        self.viewModel.cacheFullImage(data, for: cacheKey)
                         print("✅ 下载的数据已保存到缓存")
                     }
                     
