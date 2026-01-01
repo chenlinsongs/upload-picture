@@ -2,7 +2,7 @@ import SwiftUI
 
 struct MediaSectionView: View {
     let files: [FileSystemItem]
-    let viewModel: ServerBrowserViewModel
+    @ObservedObject var viewModel: ServerBrowserViewModel
     let onSelectFile: (FileSystemItem) -> Void
     
     // 使用固定尺寸的列，间距为 1（类似系统相册的紧凑布局）
@@ -22,19 +22,75 @@ struct MediaSectionView: View {
     
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 标题（保留水平 padding）
-            Text("图片和视频 (\(files.count))")
-                .font(.headline)
-                .padding(.horizontal, 16)
+            // 标题（保留水平 padding）- 显示已加载/总数
+            HStack {
+                Text("图片和视频")
+                    .font(.headline)
+                if viewModel.totalItems > 0 {
+                    Text("(\(files.count)/\(viewModel.totalItems))")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("(\(files.count))")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 16)
             
             // 网格（铺满屏幕宽度）
             LazyVGrid(columns: columns, spacing: spacing) {
-                ForEach(files) { file in
+                ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
                     MediaCard(file: file, viewModel: viewModel, size: cellSize)
                         .onTapGesture {
                             onSelectFile(file)
                         }
+                        .onAppear {
+                            // 🆕 当滚动到接近末尾时，触发加载更多
+                            checkLoadMore(index: index)
+                        }
                 }
+            }
+            
+            // 🆕 加载更多指示器
+            if viewModel.isLoadingMore {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                        .padding()
+                    Text("加载更多...")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            } else if viewModel.hasMore {
+                // 手动加载更多按钮（备用）
+                Button {
+                    Task {
+                        await viewModel.loadMoreFiles()
+                    }
+                } label: {
+                    HStack {
+                        Spacer()
+                        Text("加载更多 (\(files.count)/\(viewModel.totalItems))")
+                            .font(.subheadline)
+                            .foregroundColor(.blue)
+                        Spacer()
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+        }
+    }
+    
+    /// 🆕 检查是否需要加载更多
+    private func checkLoadMore(index: Int) {
+        // 当滚动到倒数第10个时，开始加载更多
+        let threshold = files.count - 10
+        if index >= threshold && viewModel.hasMore && !viewModel.isLoadingMore {
+            Task {
+                await viewModel.loadMoreFiles()
             }
         }
     }

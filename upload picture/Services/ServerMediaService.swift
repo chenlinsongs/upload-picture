@@ -79,18 +79,33 @@ class ServerMediaService {
     
     // MARK: - 文件浏览
     
-    /// 浏览指定根目录下的路径
+    /// 浏览指定根目录下的路径（支持分页）
+    /// - Parameters:
+    ///   - rootId: 根目录ID
+    ///   - path: 相对路径
+    ///   - page: 页码（从0开始），-1表示返回全部
+    ///   - pageSize: 每页大小
     func browseFolder(
         rootId: String,
-        path: String
+        path: String,
+        page: Int = -1,
+        pageSize: Int = 50
     ) async throws -> BrowseResult {
         var components = URLComponents(
             string: "\(baseURL)/image/roots/\(rootId)/browse"
         )!
         
-        components.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "path", value: path)
         ]
+        
+        // 添加分页参数
+        if page >= 0 {
+            queryItems.append(URLQueryItem(name: "page", value: String(page)))
+            queryItems.append(URLQueryItem(name: "pageSize", value: String(pageSize)))
+        }
+        
+        components.queryItems = queryItems
         
         guard let url = components.url else {
             print("❌ URL 构建失败")
@@ -104,6 +119,7 @@ class ServerMediaService {
         print("   Method: GET")
         print("   rootId: \(rootId)")
         print("   path: \(path)")
+        print("   page: \(page), pageSize: \(pageSize)")
         print("═══════════════════════════════════════════════════════")
         
         do {
@@ -323,6 +339,13 @@ struct BrowseResult: Codable {
     let parentPath: String?
     let isRoot: Bool
     let items: [FileSystemItem]
+    
+    // 分页信息
+    let totalItems: Int?
+    let totalPages: Int?
+    let currentPage: Int?
+    let pageSize: Int?
+    let hasMore: Bool?
 }
 
 // MARK: - 错误类型

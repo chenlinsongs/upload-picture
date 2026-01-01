@@ -19,6 +19,13 @@ class ServerBrowserViewModel: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
     
+    // 🆕 分页状态
+    @Published var currentPage: Int = 0
+    @Published var totalItems: Int = 0
+    @Published var hasMore: Bool = false
+    @Published var isLoadingMore: Bool = false
+    private let pageSize: Int = 50  // 每页大小
+    
     // UI 状态
     @Published var showSearch: Bool = false
     @Published var selectedFile: FileSystemItem?
@@ -152,21 +159,28 @@ class ServerBrowserViewModel: ObservableObject {
     
     // MARK: - 文件夹浏览
     
+    /// 加载当前目录（首次/刷新时调用，从第0页开始）
     func loadCurrentDirectory() async {
         guard let root = selectedRoot else { return }
         
         errorMessage = nil
         
+        // 🔥 重置分页状态
+        currentPage = 0
+        hasMore = false
+        
         // 🔥 标记加载中（但不阻塞 UI，因为 overlay 只在初始状态显示）
         isLoading = true
         
-        print("⏱️ 开始加载目录: \(currentPath)")
+        print("⏱️ 开始加载目录: \(currentPath) (page: 0)")
         let startTime = Date()
         
         do {
             let result = try await mediaService.browseFolder(
                 rootId: root.id,
-                path: currentPath
+                path: currentPath,
+                page: 0,
+                pageSize: pageSize
             )
             
             let networkTime = Date().timeIntervalSince(startTime)
@@ -175,10 +189,17 @@ class ServerBrowserViewModel: ObservableObject {
             // 🔥 立即更新数据并关闭加载状态
             folders = result.items.filter { $0.isFolder }
             files = result.items.filter { $0.isMediaFile }
+            
+            // 🆕 更新分页信息
+            totalItems = result.totalItems ?? result.items.count
+            hasMore = result.hasMore ?? false
+            currentPage = 0
+            
             isLoading = false
             
             let totalTime = Date().timeIntervalSince(startTime)
             print("⏱️ 总耗时: \(String(format: "%.2f", totalTime))秒, 文件夹: \(folders.count), 媒体: \(files.count)")
+            print("📄 分页信息: 总数=\(totalItems), 当前页=\(currentPage), 还有更多=\(hasMore)")
             print("✅ 画布已显示，缩略图将按需懒加载")
             
             // ✅ 缩略图将在 MediaCard 的 .onAppear 中按需加载
@@ -187,6 +208,49 @@ class ServerBrowserViewModel: ObservableObject {
             errorMessage = "加载失败: \(error.localizedDescription)"
             isLoading = false
             print("❌ 加载失败: \(error)")
+        }
+    }
+    
+    /// 🆕 加载更多文件（分页加载下一页）
+    func loadMoreFiles() async {
+        guard let root = selectedRoot else { return }
+        guard hasMore && !isLoadingMore else { return }
+        
+        isLoadingMore = true
+        let nextPage = currentPage + 1
+        
+        print("📄 加载更多: page=\(nextPage)")
+        let startTime = Date()
+        
+        do {
+            let result = try await mediaService.browseFolder(
+                rootId: root.id,
+                path: currentPath,
+                page: nextPage,
+                pageSize: pageSize
+            )
+            
+            let networkTime = Date().timeIntervalSince(startTime)
+            print("⏱️ 加载更多耗时: \(String(format: "%.2f", networkTime))秒, 新增: \(result.items.count)")
+            
+            // 🔥 追加新数据（文件夹应该都在第一页返回了，这里主要是媒体文件）
+            let newFolders = result.items.filter { $0.isFolder }
+            let newFiles = result.items.filter { $0.isMediaFile }
+            
+            folders.append(contentsOf: newFolders)
+            files.append(contentsOf: newFiles)
+            
+            // 🆕 更新分页信息
+            hasMore = result.hasMore ?? false
+            currentPage = nextPage
+            
+            isLoadingMore = false
+            
+            print("📄 已加载: 文件夹=\(folders.count), 媒体=\(files.count), 总数=\(totalItems), 还有更多=\(hasMore)")
+            
+        } catch {
+            print("❌ 加载更多失败: \(error)")
+            isLoadingMore = false
         }
     }
     
