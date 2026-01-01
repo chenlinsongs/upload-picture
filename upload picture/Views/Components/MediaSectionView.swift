@@ -112,6 +112,11 @@ struct MediaCard: View {
         .onAppear {
             viewModel.loadThumbnailForFile(file)
         }
+        .onDisappear {
+            // 🔥 关键：当视图滚出屏幕时，释放缩略图内存
+            // 下次 onAppear 时会从磁盘缓存重新加载
+            viewModel.releaseThumbnailForFile(file)
+        }
     }
     
     private func formatDuration(_ seconds: Double) -> String {

@@ -333,6 +333,21 @@ class ServerBrowserViewModel: ObservableObject {
         }
     }
     
+    /// 🆕 释放不可见的缩略图内存（当视图滚出屏幕时调用）
+    func releaseThumbnailForFile(_ file: FileSystemItem) {
+        // 取消可能正在进行的加载任务
+        if let task = thumbnailTasks[file.id] {
+            task.cancel()
+            thumbnailTasks.removeValue(forKey: file.id)
+        }
+        
+        // 释放 Image 引用（缓存仍然保留在磁盘上）
+        if let index = files.firstIndex(where: { $0.id == file.id }) {
+            files[index].thumbnailImage = nil
+            files[index].isLoading = false
+        }
+    }
+    
     private func cancelAllThumbnailTasks() {
         for (_, task) in thumbnailTasks {
             task.cancel()

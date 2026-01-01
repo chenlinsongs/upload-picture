@@ -24,9 +24,9 @@ class ServerMediaCache {
             withIntermediateDirectories: true
         )
         
-        // 配置内存缓存
-        memoryCache.countLimit = 50  // 最多50张
-        memoryCache.totalCostLimit = 50 * 1024 * 1024  // 50MB
+        // 配置内存缓存（降低限制，防止内存溢出）
+        memoryCache.countLimit = 30  // 最多30张（屏幕可见约9-12张）
+        memoryCache.totalCostLimit = 20 * 1024 * 1024  // 20MB
     }
     
     // MARK: - 缩略图缓存
