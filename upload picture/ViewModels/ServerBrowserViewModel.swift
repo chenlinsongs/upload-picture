@@ -261,9 +261,55 @@ class ServerBrowserViewModel: ObservableObject {
         await loadCurrentDirectory()
     }
     
-    // MARK: - 缩略图加载
+    // MARK: - 缩略图加载（新版：由 MediaCard 自己管理状态）
     
-    /// 🆕 懒加载单个文件的缩略图（按需加载）
+    /// 从缓存获取缩略图（同步，快速）
+    func getThumbnailFromCache(for cacheKey: String) -> Image? {
+        return cacheManager.getThumbnail(for: cacheKey)
+    }
+    
+    /// 下载缩略图并缓存（异步）
+    func downloadThumbnail(for file: FileSystemItem) async -> Image? {
+        guard let root = selectedRoot else { return nil }
+        
+        // 并发控制
+        await semaphore.wait()
+        defer {
+            Task {
+                await semaphore.signal()
+            }
+        }
+        
+        let cacheKey = "\(root.id)_\(file.id)"
+        
+        // 再次检查缓存（可能在等待信号量期间已被其他任务加载）
+        if let cached = cacheManager.getThumbnail(for: cacheKey) {
+            return cached
+        }
+        
+        // 从网络加载
+        do {
+            let data = try await mediaService.loadThumbnail(
+                rootId: root.id,
+                fileId: file.id
+            )
+            
+            // 🔥 直接缓存原始 Data，避免 Image 转换导致尺寸变化
+            cacheManager.cacheThumbnailData(data, for: cacheKey)
+            
+            if let uiImage = UIImage(data: data) {
+                return Image(uiImage: uiImage)
+            }
+        } catch {
+            print("加载缩略图失败 [\(file.name)]: \(error)")
+        }
+        
+        return nil
+    }
+    
+    // MARK: - 旧版缩略图加载方法（保留兼容）
+    
+    /// 懒加载单个文件的缩略图（按需加载）
     func loadThumbnailForFile(_ file: FileSystemItem) {
         guard let root = selectedRoot else { return }
         
@@ -289,7 +335,7 @@ class ServerBrowserViewModel: ObservableObject {
         file: FileSystemItem,
         rootId: String
     ) async {
-        // 🔥 使用并发控制（包括缓存读取）
+        // 使用并发控制
         await semaphore.wait()
         defer {
             Task {
@@ -299,7 +345,7 @@ class ServerBrowserViewModel: ObservableObject {
         
         let cacheKey = "\(rootId)_\(file.id)"
         
-        // 检查缓存（在并发控制内，避免300个任务同时读取磁盘）
+        // 检查缓存
         if let cached = cacheManager.getThumbnail(for: cacheKey) {
             await MainActor.run {
                 updateFileThumbnail(fileId: file.id, image: cached)
@@ -314,9 +360,11 @@ class ServerBrowserViewModel: ObservableObject {
                 fileId: file.id
             )
             
+            // 🔥 直接缓存原始 Data
+            cacheManager.cacheThumbnailData(data, for: cacheKey)
+            
             if let uiImage = UIImage(data: data) {
                 let image = Image(uiImage: uiImage)
-                cacheManager.cacheThumbnail(image, for: cacheKey)
                 await MainActor.run {
                     updateFileThumbnail(fileId: file.id, image: image)
                 }
@@ -327,24 +375,16 @@ class ServerBrowserViewModel: ObservableObject {
     }
     
     private func updateFileThumbnail(fileId: String, image: Image) {
-        // 🔥 必须在主线程调用
         if let index = files.firstIndex(where: { $0.id == fileId }) {
             files[index].thumbnailImage = image
         }
     }
     
-    /// 🆕 释放不可见的缩略图内存（当视图滚出屏幕时调用）
+    /// 释放不可见的缩略图内存
     func releaseThumbnailForFile(_ file: FileSystemItem) {
-        // 取消可能正在进行的加载任务
         if let task = thumbnailTasks[file.id] {
             task.cancel()
             thumbnailTasks.removeValue(forKey: file.id)
-        }
-        
-        // 释放 Image 引用（缓存仍然保留在磁盘上）
-        if let index = files.firstIndex(where: { $0.id == file.id }) {
-            files[index].thumbnailImage = nil
-            files[index].isLoading = false
         }
     }
     

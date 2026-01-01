@@ -49,6 +49,25 @@ class ServerMediaCache {
         return Image(uiImage: uiImage)
     }
     
+    /// 🔥 新版：直接缓存原始 Data（避免 Image 转换导致尺寸变化）
+    func cacheThumbnailData(_ data: Data, for key: String) {
+        guard let uiImage = UIImage(data: data) else { return }
+        
+        // 内存缓存
+        memoryCache.setObject(uiImage, forKey: key as NSString)
+        
+        // 磁盘缓存（直接保存原始数据，不做任何转换）
+        let thumbnailDir = diskCacheURL.appendingPathComponent("thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: thumbnailDir, withIntermediateDirectories: true)
+        
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        let fileURL = thumbnailDir.appendingPathComponent("\(safeKey).jpg")
+        
+        try? data.write(to: fileURL)
+    }
+    
+    /// 旧版：通过 SwiftUI Image 缓存（保留兼容，但可能导致尺寸变化）
     func cacheThumbnail(_ image: Image, for key: String) {
         guard let uiImage = image.asUIImage() else { return }
         
@@ -59,7 +78,6 @@ class ServerMediaCache {
         let thumbnailDir = diskCacheURL.appendingPathComponent("thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: thumbnailDir, withIntermediateDirectories: true)
         
-        // 将key转换为安全的文件名
         let safeKey = key.replacingOccurrences(of: "/", with: "_")
                         .replacingOccurrences(of: ":", with: "-")
         let fileURL = thumbnailDir.appendingPathComponent("\(safeKey).jpg")

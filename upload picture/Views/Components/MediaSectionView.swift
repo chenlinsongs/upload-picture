@@ -45,77 +45,107 @@ struct MediaCard: View {
     let viewModel: ServerBrowserViewModel
     let size: CGFloat
     
+    // 🔥 关键：每个 MediaCard 自己管理缩略图状态，不修改 files 数组
+    @State private var thumbnail: Image?
+    @State private var isLoading = false
+    
     var body: some View {
-        ZStack {
-            // 缩略图（服务端已返回正方形，直接显示）
-            if let thumbnail = file.thumbnailImage {
-                thumbnail
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipped()
-            } else if file.isLoading {
-                Color.gray.opacity(0.15)
-                ProgressView()
-                    .tint(.gray)
-            } else {
-                Color.gray.opacity(0.15)
-                Image(systemName: file.typeIcon)
-                    .font(.title)
-                    .foregroundColor(.gray.opacity(0.5))
+        // 🔥 使用固定尺寸的容器，确保布局稳定
+        Color.gray.opacity(0.15)
+            .frame(width: size, height: size)
+            .overlay {
+                // 缩略图（服务端已返回正方形，直接显示）
+                if let thumbnail = thumbnail {
+                    thumbnail
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipped()
+                } else if isLoading {
+                    ProgressView()
+                        .tint(.gray)
+                } else {
+                    Image(systemName: file.typeIcon)
+                        .font(.title)
+                        .foregroundColor(.gray.opacity(0.5))
+                }
             }
-            
-            // 视频标记 - 左下角
-            if file.type == .video {
-                VStack {
-                    Spacer()
-                    HStack {
-                        HStack(spacing: 2) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10))
-                            if let duration = file.duration {
-                                Text(formatDuration(duration))
-                                    .font(.system(size: 10, weight: .medium))
-                            }
+            .overlay(alignment: .bottomLeading) {
+                // 视频标记 - 左下角
+                if file.type == .video {
+                    HStack(spacing: 2) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10))
+                        if let duration = file.duration {
+                            Text(formatDuration(duration))
+                                .font(.system(size: 10, weight: .medium))
                         }
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.65))
-                        .foregroundColor(.white)
-                        .cornerRadius(3)
-                        Spacer()
                     }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.65))
+                    .foregroundColor(.white)
+                    .cornerRadius(3)
                     .padding(4)
                 }
             }
-            
-            // Live Photo标记 - 右上角
-            if file.type == .livePhoto {
-                VStack {
-                    HStack {
-                        Spacer()
-                        Image(systemName: "livephoto")
-                            .font(.system(size: 12))
-                            .padding(4)
-                            .background(Color.black.opacity(0.65))
-                            .foregroundColor(.white)
-                            .cornerRadius(3)
-                            .padding(4)
-                    }
-                    Spacer()
+            .overlay(alignment: .topTrailing) {
+                // Live Photo标记 - 右上角
+                if file.type == .livePhoto {
+                    Image(systemName: "livephoto")
+                        .font(.system(size: 12))
+                        .padding(4)
+                        .background(Color.black.opacity(0.65))
+                        .foregroundColor(.white)
+                        .cornerRadius(3)
+                        .padding(4)
                 }
             }
-        }
-        .frame(width: size, height: size)
+            
         .clipped()
         .contentShape(Rectangle())
         .onAppear {
-            viewModel.loadThumbnailForFile(file)
+            loadThumbnail()
         }
         .onDisappear {
             // 🔥 关键：当视图滚出屏幕时，释放缩略图内存
-            // 下次 onAppear 时会从磁盘缓存重新加载
-            viewModel.releaseThumbnailForFile(file)
+            thumbnail = nil
+            isLoading = false
+        }
+    }
+    
+    /// 🔥 本地加载缩略图（不修改 ViewModel 的 files 数组）
+    private func loadThumbnail() {
+        // 已有缩略图，不需要加载
+        if thumbnail != nil { return }
+        
+        guard let root = viewModel.selectedRoot else { return }
+        
+        isLoading = true
+        
+        Task {
+            let cacheKey = "\(root.id)_\(file.id)"
+            
+            // 从缓存加载
+            if let cached = viewModel.getThumbnailFromCache(for: cacheKey) {
+                await MainActor.run {
+                    self.thumbnail = cached
+                    self.isLoading = false
+                }
+                return
+            }
+            
+            // 从网络加载
+            if let loaded = await viewModel.downloadThumbnail(for: file) {
+                await MainActor.run {
+                    self.thumbnail = loaded
+                    self.isLoading = false
+                }
+            } else {
+                await MainActor.run {
+                    self.isLoading = false
+                }
+            }
         }
     }
     
