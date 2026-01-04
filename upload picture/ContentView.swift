@@ -114,24 +114,41 @@ struct ContentView: View {
     @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
     @State private var serverPort = "49153"  // 默认端口
     
-    // 服务器上传接口URL（自动使用上面配置的IP和端口）
+    // 🔥 上传设置
+    @ObservedObject private var uploadSettings = UploadSettings.shared
+    
+    // 服务器上传接口URL（自动使用上面配置的IP和端口，并附加 folder 参数）
     private var serverURL: URL {
         guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload")! // 返回占位URL
+            return URL(string: "http://localhost:49153/image/upload")!
         }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload")!
+        return buildUploadURL(endpoint: "/image/upload")
     }
     private var livePhotoUploadURL: URL {
         guard !serverHost.isEmpty else {
             return URL(string: "http://localhost:49153/image/upload-livephoto")!
         }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-livephoto")!
+        return buildUploadURL(endpoint: "/image/upload-livephoto")
     }
     private var videoUploadURL: URL {
         guard !serverHost.isEmpty else {
             return URL(string: "http://localhost:49153/image/upload-video")!
         }
-        return URL(string: "http://\(serverHost):\(serverPort)/image/upload-video")!
+        return buildUploadURL(endpoint: "/image/upload-video")
+    }
+    
+    /// 🔥 构建带有 folder 参数的上传 URL
+    private func buildUploadURL(endpoint: String) -> URL {
+        var urlString = "http://\(serverHost):\(serverPort)\(endpoint)"
+        
+        // 如果设置了上传文件夹，添加 folder 参数
+        let folder = uploadSettings.uploadFolder
+        if !folder.isEmpty {
+            let encodedFolder = folder.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? folder
+            urlString += "?folder=\(encodedFolder)"
+        }
+        
+        return URL(string: urlString) ?? URL(string: "http://\(serverHost):\(serverPort)\(endpoint)")!
     }
     private var checkFileExistsURL: URL {
         guard !serverHost.isEmpty else {
@@ -208,7 +225,9 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(
                 maxConcurrentUploads: $maxConcurrentUploads,
-                isPresented: $showSettings
+                isPresented: $showSettings,
+                serverHost: serverHost,
+                serverPort: serverPort
             )
         }
         .onChange(of: shouldStartUpload) { newValue in

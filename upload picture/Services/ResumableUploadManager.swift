@@ -294,6 +294,12 @@ class ResumableUploadManager: ObservableObject {
             requestBody["metadata"] = metadata
         }
         
+        // 🔥 添加上传文件夹设置
+        let folder = UploadSettings.shared.uploadFolder
+        if !folder.isEmpty {
+            requestBody["folder"] = folder
+        }
+        
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -470,6 +476,12 @@ class ResumableUploadManager: ObservableObject {
         var requestBody: [String: Any] = ["uploadId": uploadId]
         if let timestamp = timestamp {
             requestBody["timestamp"] = timestamp
+        }
+        
+        // 🔥 添加上传文件夹设置
+        let folder = UploadSettings.shared.uploadFolder
+        if !folder.isEmpty {
+            requestBody["folder"] = folder
         }
         
         var request = URLRequest(url: url)
