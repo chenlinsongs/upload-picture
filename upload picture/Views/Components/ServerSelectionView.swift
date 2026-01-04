@@ -21,6 +21,12 @@ struct ServerSelectionView: View {
     @State private var isTesting: Bool = false
     @State private var showConfirmButton: Bool = false
     
+    // 🔥 用于跟踪当前聚焦的输入框，支持粘贴功能
+    enum InputField {
+        case ip, port
+    }
+    @FocusState private var focusedField: InputField?
+    
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
@@ -150,6 +156,7 @@ struct ServerSelectionView: View {
                                                 .stroke(Color(.systemGray4), lineWidth: 1)
                                         )
                                         .keyboardType(.decimalPad)
+                                        .focused($focusedField, equals: .ip)
                                 }
                                 
                                 VStack(alignment: .leading, spacing: 6) {
@@ -167,12 +174,24 @@ struct ServerSelectionView: View {
                                                 .stroke(Color(.systemGray4), lineWidth: 1)
                                         )
                                         .keyboardType(.numberPad)
+                                        .focused($focusedField, equals: .port)
                                         .frame(width: 100)
                                 }
                             }
                             .toolbar {
                                 ToolbarItemGroup(placement: .keyboard) {
+                                    // 🔥 粘贴按钮
+                                    Button {
+                                        pasteFromClipboard()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "doc.on.clipboard")
+                                            Text("粘贴")
+                                        }
+                                    }
+                                    
                                     Spacer()
+                                    
                                     Button("完成") {
                                         hideKeyboard()
                                     }
@@ -361,6 +380,35 @@ struct ServerSelectionView: View {
         
         isPresented = false
         showToast = true
+    }
+    
+    // 🔥 从剪贴板粘贴
+    private func pasteFromClipboard() {
+        guard let pasteString = UIPasteboard.general.string else { return }
+        
+        let trimmed = pasteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        switch focusedField {
+        case .ip:
+            // 智能解析：如果粘贴的是 IP:Port 格式，自动分离
+            if trimmed.contains(":") {
+                let parts = trimmed.split(separator: ":")
+                if parts.count == 2 {
+                    manualIP = String(parts[0])
+                    manualPort = String(parts[1])
+                    return
+                }
+            }
+            // 普通粘贴
+            manualIP = trimmed
+            
+        case .port:
+            // 只保留数字
+            manualPort = trimmed.filter { $0.isNumber }
+            
+        case .none:
+            break
+        }
     }
     
     // 测试连接

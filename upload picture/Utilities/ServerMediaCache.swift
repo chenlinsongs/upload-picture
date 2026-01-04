@@ -126,6 +126,45 @@ class ServerMediaCache {
             .appendingPathComponent("\(safeKey).dat")
     }
     
+    // MARK: - Live Photo 缓存
+    
+    /// 获取缓存的 Live Photo 数据（图片和视频）
+    func getLivePhoto(for key: String) -> (imageData: Data, videoData: Data)? {
+        let livePhotoDir = diskCacheURL.appendingPathComponent("livePhotos", isDirectory: true)
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        
+        let imageURL = livePhotoDir.appendingPathComponent("\(safeKey)_image.dat")
+        let videoURL = livePhotoDir.appendingPathComponent("\(safeKey)_video.dat")
+        
+        guard let imageData = try? Data(contentsOf: imageURL),
+              let videoData = try? Data(contentsOf: videoURL) else {
+            return nil
+        }
+        
+        return (imageData, videoData)
+    }
+    
+    /// 缓存 Live Photo 数据（图片和视频）
+    func cacheLivePhoto(imageData: Data, videoData: Data, for key: String) {
+        let livePhotoDir = diskCacheURL.appendingPathComponent("livePhotos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: livePhotoDir, withIntermediateDirectories: true)
+        
+        let safeKey = key.replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: ":", with: "-")
+        
+        let imageURL = livePhotoDir.appendingPathComponent("\(safeKey)_image.dat")
+        let videoURL = livePhotoDir.appendingPathComponent("\(safeKey)_video.dat")
+        
+        try? imageData.write(to: imageURL)
+        try? videoData.write(to: videoURL)
+    }
+    
+    /// 检查 Live Photo 是否已缓存
+    func hasLivePhotoCache(for key: String) -> Bool {
+        return getLivePhoto(for: key) != nil
+    }
+    
     // MARK: - 根目录封面缓存
     
     func getRootCover(rootId: String) -> Image? {

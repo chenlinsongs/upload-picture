@@ -47,6 +47,11 @@ class ServerBrowserViewModel: ObservableObject {
         return selectedRoot
     }
     
+    /// 服务器基础 URL（供 Live Photo 等功能使用）
+    var serverBaseURL: String {
+        return mediaService.baseURLString
+    }
+    
     // MARK: - Computed Properties
     
     var isAtRoot: Bool {
@@ -517,6 +522,14 @@ class ServerBrowserViewModel: ObservableObject {
     ) async {
         guard let root = selectedRoot else { return }
         
+        // 🔥 Live Photo 需要使用专门的方法，不能在这里处理
+        if file.type == .livePhoto {
+            await MainActor.run {
+                errorMessage = "Live Photo 请在详情预览页中保存"
+            }
+            return
+        }
+        
         do {
             let data = try await mediaService.downloadFile(
                 rootId: root.id,
@@ -574,11 +587,8 @@ class ServerBrowserViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: tempURL)
                 
             case .livePhoto:
-                // Live Photo 暂时按图片处理
-                try await PHPhotoLibrary.shared().performChanges {
-                    let creationRequest = PHAssetCreationRequest.forAsset()
-                    creationRequest.addResource(with: .photo, data: data, options: nil)
-                }
+                // Live Photo 需要使用专门的方法保存（需要图片和视频文件）
+                throw ServiceError.serverError("请使用 saveLivePhotoToPhotoLibrary 方法保存 Live Photo")
                 
             case .folder:
                 // 文件夹不应该到这里
@@ -592,6 +602,44 @@ class ServerBrowserViewModel: ObservableObject {
             await MainActor.run {
                 errorMessage = "保存失败: \(error.localizedDescription)"
                 print("❌ 保存到相册失败: \(error)")
+            }
+        }
+    }
+    
+    // 🔥 保存 Live Photo 到相册（需要图片和视频文件的 URL）
+    func saveLivePhotoToPhotoLibrary(imageURL: URL, videoURL: URL) async {
+        // 检查相册权限
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        
+        guard status == .authorized || status == .limited else {
+            await MainActor.run {
+                errorMessage = "需要相册权限才能保存媒体文件"
+            }
+            return
+        }
+        
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let creationRequest = PHAssetCreationRequest.forAsset()
+                
+                // 添加图片资源
+                let imageOptions = PHAssetResourceCreationOptions()
+                imageOptions.shouldMoveFile = false  // 不移动文件，保留原始临时文件
+                creationRequest.addResource(with: .photo, fileURL: imageURL, options: imageOptions)
+                
+                // 添加视频资源（Live Photo 的动态部分）
+                let videoOptions = PHAssetResourceCreationOptions()
+                videoOptions.shouldMoveFile = false
+                creationRequest.addResource(with: .pairedVideo, fileURL: videoURL, options: videoOptions)
+            }
+            
+            await MainActor.run {
+                print("✅ Live Photo 已保存到相册")
+            }
+        } catch {
+            await MainActor.run {
+                errorMessage = "保存 Live Photo 失败: \(error.localizedDescription)"
+                print("❌ 保存 Live Photo 失败: \(error)")
             }
         }
     }

@@ -10,6 +10,9 @@ class ServerMediaService {
     let serverIP: String
     let serverPort: String  // 保持为 String，与 ServerInfo 一致
     
+    // 🔥 公开基础 URL（供 Live Photo 等功能使用）
+    var baseURLString: String { baseURL }
+    
     init(serverInfo: ServerInfo) {
         self.serverIP = serverInfo.ipAddress
         self.serverPort = serverInfo.port

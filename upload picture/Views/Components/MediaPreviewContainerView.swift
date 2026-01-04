@@ -1,6 +1,8 @@
 import SwiftUI
 import AVKit
 import Combine
+import Photos
+import PhotosUI
 
 /// 媒体预览容器视图 - 支持左右滑动切换图片/视频
 struct MediaPreviewContainerView: View {
@@ -18,6 +20,10 @@ struct MediaPreviewContainerView: View {
     
     /// 🔥 每个页面的加载状态（使用文件 ID 作为 key）
     @State private var pageLoadingStates: [String: Bool] = [:]
+    
+    /// 🔥 当前 Live Photo 的临时文件 URL（由子视图回调设置）
+    @State private var currentLivePhotoImageURL: URL?
+    @State private var currentLivePhotoVideoURL: URL?
     
     /// 当前页面是否正在加载
     private var isCurrentPageLoading: Bool {
@@ -45,6 +51,13 @@ struct MediaPreviewContainerView: View {
                             onLoadingStateChanged: { isLoading in
                                 // 🔥 每个页面报告自己的加载状态
                                 pageLoadingStates[file.id] = isLoading
+                            },
+                            onLivePhotoReady: { imageURL, videoURL in
+                                // 🔥 当 Live Photo 加载完成时，保存临时文件 URL
+                                if file.id == currentFile?.id {
+                                    currentLivePhotoImageURL = imageURL
+                                    currentLivePhotoVideoURL = videoURL
+                                }
                             }
                         )
                         .tag(index)
@@ -97,7 +110,14 @@ struct MediaPreviewContainerView: View {
             Button("好的", role: .cancel) { }
         } message: {
             if let file = currentFile {
-                Text("\(file.type == .video ? "视频" : "图片")已保存到相册")
+                switch file.type {
+                case .video:
+                    Text("视频已保存到相册")
+                case .livePhoto:
+                    Text("Live Photo 已保存到相册")
+                case .image, .folder:
+                    Text("图片已保存到相册")
+                }
             }
         }
     }
@@ -113,21 +133,39 @@ struct MediaPreviewContainerView: View {
         guard let file = currentFile else { return }
         
         Task {
-            do {
-                let data = try await viewModel.loadFullImage(file: file)
-                await viewModel.saveToPhotoLibraryDirect(
-                    data: data,
-                    fileName: file.name,
-                    fileType: file.type
-                )
+            if file.type == .livePhoto {
+                // 🔥 Live Photo 使用已加载的临时文件保存
+                guard let imageURL = currentLivePhotoImageURL,
+                      let videoURL = currentLivePhotoVideoURL else {
+                    print("❌ Live Photo 尚未加载完成，无法保存")
+                    return
+                }
+                
+                await viewModel.saveLivePhotoToPhotoLibrary(imageURL: imageURL, videoURL: videoURL)
                 
                 if viewModel.errorMessage == nil {
                     await MainActor.run {
                         showSaveSuccess = true
                     }
                 }
-            } catch {
-                print("❌ 保存失败: \(error)")
+            } else {
+                // 图片或视频
+                do {
+                    let data = try await viewModel.loadFullImage(file: file)
+                    await viewModel.saveToPhotoLibraryDirect(
+                        data: data,
+                        fileName: file.name,
+                        fileType: file.type
+                    )
+                    
+                    if viewModel.errorMessage == nil {
+                        await MainActor.run {
+                            showSaveSuccess = true
+                        }
+                    }
+                } catch {
+                    print("❌ 保存失败: \(error)")
+                }
             }
         }
     }
@@ -140,6 +178,9 @@ struct MediaPreviewPage: View {
     
     /// 🔥 向外报告加载状态的回调
     var onLoadingStateChanged: ((Bool) -> Void)?
+    
+    /// 🔥 Live Photo 加载完成回调（传递图片URL和视频URL）
+    var onLivePhotoReady: ((URL, URL) -> Void)?
     
     @State private var fullImage: Image?
     @State private var videoURL: URL?
@@ -167,15 +208,26 @@ struct MediaPreviewPage: View {
     @State private var showSuccessAlert = false
     @State private var isLoadingComplete = false
     
+    // 🔥 Live Photo 相关状态
+    @State private var livePhoto: PHLivePhoto?
+    @State private var livePhotoImageURL: URL?
+    @State private var livePhotoVideoURL: URL?
+    @State private var livePhotoProgress: Double = 0.0
+    @State private var livePhotoImageProgress: Double = 0.0
+    @State private var livePhotoVideoProgress: Double = 0.0
+    
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             
             // 主内容区域
             Group {
-                if file.type == .video {
+                switch file.type {
+                case .video:
                     videoContent
-                } else {
+                case .livePhoto:
+                    livePhotoContent
+                case .image, .folder:
                     imageContent
                 }
             }
@@ -184,9 +236,12 @@ struct MediaPreviewPage: View {
             progressOverlay
         }
         .task {
-            if file.type == .video {
+            switch file.type {
+            case .video:
                 await loadVideo()
-            } else {
+            case .livePhoto:
+                await loadLivePhoto()
+            case .image, .folder:
                 await loadFullImage()
             }
         }
@@ -201,7 +256,14 @@ struct MediaPreviewPage: View {
         .alert("保存成功", isPresented: $showSuccessAlert) {
             Button("好的", role: .cancel) { }
         } message: {
-            Text("\(file.type == .video ? "视频" : "图片")已保存到相册")
+            switch file.type {
+            case .video:
+                Text("视频已保存到相册")
+            case .livePhoto:
+                Text("Live Photo 已保存到相册")
+            case .image, .folder:
+                Text("图片已保存到相册")
+            }
         }
     }
     
@@ -281,7 +343,124 @@ struct MediaPreviewPage: View {
         }
     }
     
+    // MARK: - Live Photo 内容
+    
+    @ViewBuilder
+    private var livePhotoContent: some View {
+        if let livePhoto = livePhoto {
+            // 🔥 根据缩放状态选择不同的手势配置，与图片保持一致
+            if scale > 1.0 {
+                // 放大状态：支持拖动和缩放
+                zoomableLivePhotoView(livePhoto: livePhoto)
+            } else {
+                // 正常状态：只支持缩放和双击，让 TabView 滑动正常工作
+                normalLivePhotoView(livePhoto: livePhoto)
+            }
+        } else if isLoadingInternal {
+            VStack(spacing: 20) {
+                ProgressView("加载 Live Photo 中...")
+                    .foregroundColor(.white)
+                
+                if livePhotoProgress > 0 {
+                    VStack(spacing: 8) {
+                        ProgressView(value: livePhotoProgress, total: 1.0)
+                            .progressViewStyle(LinearProgressViewStyle(tint: .white))
+                            .frame(width: 200)
+                        
+                        Text("\(Int(livePhotoProgress * 100))%")
+                            .foregroundColor(.white)
+                            .font(.caption)
+                        
+                        // 🔥 显示详细信息（总大小、已下载、速率）
+                        if totalBytes > 0 {
+                            HStack(spacing: 8) {
+                                Text("\(formatBytes(loadedBytes)) / \(formatBytes(totalBytes))")
+                                    .foregroundColor(.white.opacity(0.8))
+                                    .font(.caption2)
+                                
+                                if loadSpeed > 0 {
+                                    Text("•")
+                                        .foregroundColor(.white.opacity(0.8))
+                                        .font(.caption2)
+                                    Text("\(formatSpeed(loadSpeed))")
+                                        .foregroundColor(.white.opacity(0.8))
+                                        .font(.caption2)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let thumbnail = file.thumbnailImage {
+            thumbnail
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .blur(radius: 10)
+        }
+    }
+    
     // MARK: - 图片视图辅助函数
+    
+    /// 正常状态的 Live Photo 视图 - 不拦截水平滑动
+    @ViewBuilder
+    private func normalLivePhotoView(livePhoto: PHLivePhoto) -> some View {
+        LivePhotoView(livePhoto: livePhoto)
+            .scaleEffect(scale)
+            .offset(offset)
+            // 🔥 使用 simultaneousGesture 让缩放手势不阻止 TabView 滑动
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        scale = value
+                    }
+                    .onEnded { _ in
+                        withAnimation {
+                            if scale < 1.0 {
+                                scale = 1.0
+                            }
+                        }
+                    }
+            )
+            .onTapGesture(count: 2) {
+                withAnimation {
+                    scale = 2.0
+                }
+            }
+    }
+    
+    /// 放大状态的 Live Photo 视图 - 支持拖动平移
+    @ViewBuilder
+    private func zoomableLivePhotoView(livePhoto: PHLivePhoto) -> some View {
+        LivePhotoView(livePhoto: livePhoto)
+            .scaleEffect(scale)
+            .offset(offset)
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        scale = value
+                    }
+                    .onEnded { _ in
+                        withAnimation {
+                            if scale < 1.0 {
+                                scale = 1.0
+                                offset = .zero
+                            }
+                        }
+                    }
+            )
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        offset = value.translation
+                    }
+            )
+            .onTapGesture(count: 2) {
+                withAnimation {
+                    scale = 1.0
+                    offset = .zero
+                }
+            }
+    }
     
     /// 正常状态的图片视图 - 不拦截水平滑动
     @ViewBuilder
@@ -490,6 +669,242 @@ struct MediaPreviewPage: View {
         }
     }
     
+    // 🔥 加载 Live Photo（同时下载图片和视频，合成 PHLivePhoto）
+    private func loadLivePhoto() async {
+        print("🔹 loadLivePhoto() 开始 [MediaPreviewPage]")
+        isLoadingInternal = true
+        onLoadingStateChanged?(true)
+        livePhotoProgress = 0.0
+        defer { 
+            if livePhoto == nil {
+                isLoadingInternal = false
+                onLoadingStateChanged?(false)
+            }
+        }
+        
+        guard let root = viewModel.currentRoot else {
+            print("❌ currentRoot 为 nil")
+            return
+        }
+        
+        // 缓存 key
+        let cacheKey = "\(root.id)_\(file.id)_livephoto"
+        
+        // 🔥 先检查缓存
+        if let cached = viewModel.cacheManager.getLivePhoto(for: cacheKey) {
+            print("✅ 从缓存加载 Live Photo [MediaPreviewPage]")
+            await createLivePhotoFromData(imageData: cached.imageData, videoData: cached.videoData)
+            return
+        }
+        
+        // 获取图片和视频的下载 URL
+        let baseURL = viewModel.serverBaseURL
+        guard let imageUrl = file.fullUrl,
+              let videoUrl = file.videoUrl else {
+            print("❌ Live Photo 缺少图片或视频 URL")
+            return
+        }
+        
+        let imageURLString = "\(baseURL)\(imageUrl)"
+        let videoURLString = "\(baseURL)\(videoUrl)"
+        
+        print("   图片 URL: \(imageURLString)")
+        print("   视频 URL: \(videoURLString)")
+        
+        // 计算总大小
+        let totalFileSize = file.fileSize ?? 0
+        await MainActor.run {
+            self.totalBytes = totalFileSize
+        }
+        
+        // 重置进度
+        await MainActor.run {
+            livePhotoImageProgress = 0.0
+            livePhotoVideoProgress = 0.0
+            livePhotoProgress = 0.0
+            loadedBytes = 0
+            loadSpeed = 0.0
+        }
+        
+        do {
+            // 并行下载图片和视频，使用独立的进度追踪
+            async let imageDataTask = downloadLivePhotoComponent(from: imageURLString, isImage: true)
+            async let videoDataTask = downloadLivePhotoComponent(from: videoURLString, isImage: false)
+            
+            let (imageData, videoData) = try await (imageDataTask, videoDataTask)
+            
+            print("✅ 图片下载完成: \(imageData.count) bytes")
+            print("✅ 视频下载完成: \(videoData.count) bytes")
+            
+            // 🔥 保存到缓存
+            viewModel.cacheManager.cacheLivePhoto(imageData: imageData, videoData: videoData, for: cacheKey)
+            
+            // 保存到临时文件
+            let tempDir = FileManager.default.temporaryDirectory
+            let imageFileName = file.imageFileName ?? "live_photo.heic"
+            let videoFileName = file.videoFileName ?? "live_photo.mov"
+            
+            let imageTempURL = tempDir.appendingPathComponent(UUID().uuidString + "_" + imageFileName)
+            let videoTempURL = tempDir.appendingPathComponent(UUID().uuidString + "_" + videoFileName)
+            
+            try imageData.write(to: imageTempURL)
+            try videoData.write(to: videoTempURL)
+            
+            print("✅ 临时文件保存成功")
+            
+            // 保存 URL 用于后续保存到相册
+            self.livePhotoImageURL = imageTempURL
+            self.livePhotoVideoURL = videoTempURL
+            
+            await MainActor.run {
+                livePhotoProgress = 0.95
+            }
+            
+            // 使用 PHLivePhoto.request 来创建 Live Photo
+            let createdLivePhoto = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PHLivePhoto, Error>) in
+                PHLivePhoto.request(
+                    withResourceFileURLs: [imageTempURL, videoTempURL],
+                    placeholderImage: UIImage(data: imageData),
+                    targetSize: .zero,
+                    contentMode: .aspectFit
+                ) { livePhoto, info in
+                    if let error = info[PHLivePhotoInfoErrorKey] as? Error {
+                        continuation.resume(throwing: error)
+                    } else if let livePhoto = livePhoto {
+                        let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? Bool) ?? false
+                        if !isDegraded {
+                            continuation.resume(returning: livePhoto)
+                        }
+                    } else {
+                        continuation.resume(throwing: NSError(domain: "LivePhoto", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法创建 Live Photo"]))
+                    }
+                }
+            }
+            
+            await MainActor.run {
+                self.livePhoto = createdLivePhoto
+                self.livePhotoProgress = 1.0
+                self.isLoadingInternal = false
+                self.isLoadingComplete = true
+                self.onLoadingStateChanged?(false)
+                
+                // 🔥 通知父视图 Live Photo 已准备好保存
+                if let imageURL = self.livePhotoImageURL, let videoURL = self.livePhotoVideoURL {
+                    self.onLivePhotoReady?(imageURL, videoURL)
+                }
+                print("✅ Live Photo 加载完成")
+            }
+            
+        } catch {
+            print("❌ 加载 Live Photo 失败: \(error)")
+            await MainActor.run {
+                isLoadingInternal = false
+                onLoadingStateChanged?(false)
+            }
+        }
+    }
+    
+    // 🔥 从缓存数据创建 Live Photo
+    private func createLivePhotoFromData(imageData: Data, videoData: Data) async {
+        let tempDir = FileManager.default.temporaryDirectory
+        let imageFileName = file.imageFileName ?? "live_photo.heic"
+        let videoFileName = file.videoFileName ?? "live_photo.mov"
+        
+        let imageTempURL = tempDir.appendingPathComponent(UUID().uuidString + "_" + imageFileName)
+        let videoTempURL = tempDir.appendingPathComponent(UUID().uuidString + "_" + videoFileName)
+        
+        do {
+            try imageData.write(to: imageTempURL)
+            try videoData.write(to: videoTempURL)
+            
+            self.livePhotoImageURL = imageTempURL
+            self.livePhotoVideoURL = videoTempURL
+            
+            let createdLivePhoto = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PHLivePhoto, Error>) in
+                PHLivePhoto.request(
+                    withResourceFileURLs: [imageTempURL, videoTempURL],
+                    placeholderImage: UIImage(data: imageData),
+                    targetSize: .zero,
+                    contentMode: .aspectFit
+                ) { livePhoto, info in
+                    if let error = info[PHLivePhotoInfoErrorKey] as? Error {
+                        continuation.resume(throwing: error)
+                    } else if let livePhoto = livePhoto {
+                        let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? Bool) ?? false
+                        if !isDegraded {
+                            continuation.resume(returning: livePhoto)
+                        }
+                    } else {
+                        continuation.resume(throwing: NSError(domain: "LivePhoto", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法创建 Live Photo"]))
+                    }
+                }
+            }
+            
+            await MainActor.run {
+                self.livePhoto = createdLivePhoto
+                self.livePhotoProgress = 1.0
+                self.isLoadingInternal = false
+                self.isLoadingComplete = true
+                self.onLoadingStateChanged?(false)
+                
+                if let imageURL = self.livePhotoImageURL, let videoURL = self.livePhotoVideoURL {
+                    self.onLivePhotoReady?(imageURL, videoURL)
+                }
+                print("✅ Live Photo 从缓存加载完成 [MediaPreviewPage]")
+            }
+        } catch {
+            print("❌ 从缓存创建 Live Photo 失败: \(error)")
+            await MainActor.run {
+                isLoadingInternal = false
+                onLoadingStateChanged?(false)
+            }
+        }
+    }
+    
+    // 🔥 下载 Live Photo 组件（图片或视频）- 使用高效的 URLSession download
+    private func downloadLivePhotoComponent(from urlString: String, isImage: Bool) async throws -> Data {
+        guard let url = URL(string: urlString) else {
+            throw URLError(.badURL)
+        }
+        
+        // 🔥 使用 URLSession downloadTask 实现高效下载
+        // 注意：struct 中不能使用 [weak self]，需要捕获需要的变量
+        let updateProgress: (Double, Double, Bool) -> Void = { progress, speed, isImageComponent in
+            Task { @MainActor in
+                if isImageComponent {
+                    self.livePhotoImageProgress = progress
+                } else {
+                    self.livePhotoVideoProgress = progress
+                }
+                self.livePhotoProgress = (self.livePhotoImageProgress + self.livePhotoVideoProgress) / 2.0
+                let totalReceived = Int64(Double(self.totalBytes) * self.livePhotoProgress)
+                self.loadedBytes = totalReceived
+                self.loadSpeed = speed
+            }
+        }
+        
+        return try await withCheckedThrowingContinuation { continuation in
+            let delegate = MediaPreviewLivePhotoDownloadDelegate(
+                isImage: isImage,
+                onProgress: { progress, speed in
+                    updateProgress(progress, speed, isImage)
+                },
+                onComplete: { result in
+                    switch result {
+                    case .success(let data):
+                        continuation.resume(returning: data)
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
+            )
+            
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let task = session.downloadTask(with: url)
+            task.resume()
+        }
+    }
+    
     private func loadVideo() async {
         await MainActor.run {
             isLoadingInternal = true
@@ -686,6 +1101,17 @@ struct MediaPreviewPage: View {
             try? FileManager.default.removeItem(at: url)
         }
         
+        // 🔥 清理 Live Photo 临时文件
+        if let imageURL = livePhotoImageURL {
+            try? FileManager.default.removeItem(at: imageURL)
+        }
+        if let videoURL = livePhotoVideoURL {
+            try? FileManager.default.removeItem(at: videoURL)
+        }
+        livePhotoImageURL = nil
+        livePhotoVideoURL = nil
+        livePhoto = nil
+        
         // 处理下载任务
         if let task = downloadTask {
             if !isLoadingComplete {
@@ -716,6 +1142,63 @@ struct MediaPreviewPage: View {
         formatter.includesUnit = true
         formatter.isAdaptive = true
         return formatter.string(fromByteCount: Int64(bytesPerSecond)) + "/s"
+    }
+}
+
+// 🔥 MediaPreviewPage Live Photo 高效下载代理
+private class MediaPreviewLivePhotoDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    let isImage: Bool
+    let onProgress: (Double, Double) -> Void  // (progress, speed)
+    let onComplete: (Result<Data, Error>) -> Void
+    
+    private var lastUpdateTime: Date?
+    private var lastBytes: Int64 = 0
+    
+    init(isImage: Bool, onProgress: @escaping (Double, Double) -> Void, onComplete: @escaping (Result<Data, Error>) -> Void) {
+        self.isImage = isImage
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+    
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        do {
+            let data = try Data(contentsOf: location)
+            onProgress(1.0, 0)
+            onComplete(.success(data))
+        } catch {
+            onComplete(.failure(error))
+        }
+        session.invalidateAndCancel()
+    }
+    
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let now = Date()
+        
+        if lastUpdateTime == nil {
+            lastUpdateTime = now
+        }
+        
+        // 每 100ms 更新一次进度
+        if let lastUpdate = lastUpdateTime, now.timeIntervalSince(lastUpdate) >= 0.1 {
+            let progress = totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
+            
+            // 计算速率
+            let bytesThisInterval = totalBytesWritten - lastBytes
+            let timeInterval = now.timeIntervalSince(lastUpdate)
+            let speed = timeInterval > 0 ? Double(bytesThisInterval) / timeInterval : 0
+            
+            lastUpdateTime = now
+            lastBytes = totalBytesWritten
+            
+            onProgress(progress, speed)
+        }
+    }
+    
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error {
+            onComplete(.failure(error))
+        }
+        session.invalidateAndCancel()
     }
 }
 

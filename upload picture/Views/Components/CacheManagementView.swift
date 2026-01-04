@@ -1,6 +1,8 @@
 import SwiftUI
 import Combine
 import AVKit
+import Photos
+import PhotosUI
 
 /// 缓存管理视图
 struct CacheManagementView: View {
@@ -35,6 +37,13 @@ struct CacheManagementView: View {
                             .foregroundColor(.secondary)
                     }
                     
+                    HStack {
+                        Label("Live Photo 数量", systemImage: "livephoto")
+                        Spacer()
+                        Text("\(viewModel.livePhotoCount) 个")
+                            .foregroundColor(.secondary)
+                    }
+                    
                     Button(action: {
                         viewModel.refreshCacheInfo()
                     }) {
@@ -53,6 +62,10 @@ struct CacheManagementView: View {
                     
                     NavigationLink(destination: CachedImagesBrowserView(cacheType: .fullImages)) {
                         Label("浏览完整图片", systemImage: "photo.fill")
+                    }
+                    
+                    NavigationLink(destination: CachedImagesBrowserView(cacheType: .livePhotos)) {
+                        Label("浏览 Live Photo", systemImage: "livephoto")
                     }
                 }
                 
@@ -144,6 +157,7 @@ class CacheManagementViewModel: ObservableObject {
     @Published var cacheSize: Int64 = 0
     @Published var thumbnailCount: Int = 0
     @Published var fullImageCount: Int = 0
+    @Published var livePhotoCount: Int = 0
     
     private let serverMediaCache = ServerMediaCache()
     
@@ -156,13 +170,37 @@ class CacheManagementViewModel: ObservableObject {
             let size = self.serverMediaCache.getCacheSize()
             let thumbCount = self.countFiles(in: "thumbnails")
             let fullCount = self.countFiles(in: "fullImages")
+            let livePhotoCount = self.countLivePhotos()
             
             DispatchQueue.main.async {
                 self.cacheSize = size
                 self.thumbnailCount = thumbCount
                 self.fullImageCount = fullCount
+                self.livePhotoCount = livePhotoCount
             }
         }
+    }
+    
+    private func countLivePhotos() -> Int {
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let targetDir = cacheDir.appendingPathComponent("ServerMedia/livePhotos", isDirectory: true)
+        
+        guard let enumerator = FileManager.default.enumerator(
+            at: targetDir,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        ) else {
+            return 0
+        }
+        
+        var count = 0
+        for case let fileURL as URL in enumerator {
+            // 只计算 _image.dat 文件数量（每个 Live Photo 有一个）
+            if fileURL.lastPathComponent.hasSuffix("_image.dat") {
+                count += 1
+            }
+        }
+        
+        return count
     }
     
     func clearAllCache() {
@@ -209,11 +247,13 @@ class CacheManagementViewModel: ObservableObject {
 enum CacheType {
     case thumbnails
     case fullImages
+    case livePhotos
     
     var title: String {
         switch self {
         case .thumbnails: return "缩略图缓存"
         case .fullImages: return "完整图片缓存"
+        case .livePhotos: return "Live Photo 缓存"
         }
     }
     
@@ -221,6 +261,7 @@ enum CacheType {
         switch self {
         case .thumbnails: return "thumbnails"
         case .fullImages: return "fullImages"
+        case .livePhotos: return "livePhotos"
         }
     }
 }
@@ -284,6 +325,23 @@ struct CachedImageInfo: Identifiable {
     let fileURL: URL
     let fileSize: Int64
     let modifiedDate: Date
+    let cacheType: CacheType  // 🔥 添加缓存类型
+    
+    // 🔥 缓存的文件类型（通过 magic bytes 检测）
+    private(set) var detectedMediaType: DetectedMediaType = .unknown
+    
+    enum DetectedMediaType {
+        case image
+        case video
+        case unknown
+    }
+    
+    // 🔥 Live Photo 的视频文件 URL（仅 Live Photo 类型有效）
+    var videoFileURL: URL? {
+        guard isLivePhoto else { return nil }
+        let videoFileName = fileName.replacingOccurrences(of: "_image.dat", with: "_video.dat")
+        return fileURL.deletingLastPathComponent().appendingPathComponent(videoFileName)
+    }
     
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
@@ -296,11 +354,94 @@ struct CachedImageInfo: Identifiable {
         return formatter.string(from: modifiedDate)
     }
     
-    /// 判断是否为视频文件（完整图片缓存中的.dat文件）
+    /// 判断是否为视频文件
     var isVideo: Bool {
-        // 完整图片缓存中的视频文件也是.dat格式
-        // 通过文件大小判断：视频通常较大（>1MB）
-        return fileName.hasSuffix(".dat") && fileSize > 1_000_000
+        if cacheType == .fullImages {
+            return detectedMediaType == .video
+        }
+        return false
+    }
+    
+    /// 判断是否为 Live Photo
+    var isLivePhoto: Bool {
+        return cacheType == .livePhotos && fileName.hasSuffix("_image.dat")
+    }
+    
+    /// 🔥 检测文件类型（通过 magic bytes）
+    mutating func detectMediaType() {
+        guard cacheType == .fullImages else { return }
+        
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            detectedMediaType = .unknown
+            return
+        }
+        defer { try? handle.close() }
+        
+        // 读取前 12 字节用于判断
+        guard let headerData = try? handle.read(upToCount: 12),
+              headerData.count >= 4 else {
+            detectedMediaType = .unknown
+            return
+        }
+        
+        let bytes = [UInt8](headerData)
+        
+        // JPEG: FF D8 FF
+        if bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            detectedMediaType = .image
+            return
+        }
+        
+        // PNG: 89 50 4E 47 (‰PNG)
+        if bytes.count >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+            detectedMediaType = .image
+            return
+        }
+        
+        // GIF: 47 49 46 38 (GIF8)
+        if bytes.count >= 4 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 {
+            detectedMediaType = .image
+            return
+        }
+        
+        // WebP: 52 49 46 46 ... 57 45 42 50 (RIFF...WEBP)
+        if bytes.count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+           bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+            detectedMediaType = .image
+            return
+        }
+        
+        // HEIC/HEIF/MP4/MOV: 检查 ftyp box（偏移 4 字节处）
+        if bytes.count >= 12 {
+            let ftypString = String(bytes: bytes[4..<8], encoding: .ascii) ?? ""
+            
+            if ftypString == "ftyp" {
+                // 读取品牌标识
+                let brandString = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+                
+                // HEIC/HEIF 品牌
+                let imageBrands = ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif"]
+                // 视频品牌
+                let videoBrands = ["isom", "mp41", "mp42", "avc1", "qt  ", "M4V ", "M4A "]
+                
+                if imageBrands.contains(brandString.lowercased()) {
+                    detectedMediaType = .image
+                    return
+                }
+                
+                if videoBrands.contains(brandString) || brandString.hasPrefix("mp4") || brandString.hasPrefix("M4") {
+                    detectedMediaType = .video
+                    return
+                }
+                
+                // 默认 ftyp 为视频（MP4/MOV 等）
+                detectedMediaType = .video
+                return
+            }
+        }
+        
+        // 无法识别
+        detectedMediaType = .unknown
     }
 }
 
@@ -334,12 +475,21 @@ class CachedImagesBrowserViewModel: ObservableObject {
                    let fileSize = resourceValues.fileSize,
                    let modifiedDate = resourceValues.contentModificationDate {
                     
-                    let imageInfo = CachedImageInfo(
+                    // 🔥 Live Photo 缓存只显示 _image.dat 文件
+                    if self.cacheType == .livePhotos && !fileURL.lastPathComponent.hasSuffix("_image.dat") {
+                        continue
+                    }
+                    
+                    var imageInfo = CachedImageInfo(
                         fileName: fileURL.lastPathComponent,
                         fileURL: fileURL,
                         fileSize: Int64(fileSize),
-                        modifiedDate: modifiedDate
+                        modifiedDate: modifiedDate,
+                        cacheType: self.cacheType
                     )
+                    
+                    // 🔥 检测文件类型（区分图片和视频）
+                    imageInfo.detectMediaType()
                     imageInfos.append(imageInfo)
                 }
             }
@@ -379,7 +529,7 @@ struct CachedImageCell: View {
                         Rectangle()
                             .fill(Color.gray.opacity(0.3))
                             .overlay(
-                                Image(systemName: imageInfo.isVideo ? "video.fill" : "photo")
+                                Image(systemName: cellIcon)
                                     .font(.largeTitle)
                                     .foregroundColor(.white)
                             )
@@ -389,12 +539,12 @@ struct CachedImageCell: View {
                 .clipped()
                 .cornerRadius(8)
                 
-                // 视频标记
-                if imageInfo.isVideo {
+                // 视频/Live Photo 标记
+                if imageInfo.isVideo || imageInfo.isLivePhoto {
                     VStack {
                         Spacer()
                         HStack {
-                            Image(systemName: "play.circle.fill")
+                            Image(systemName: imageInfo.isLivePhoto ? "livephoto" : "play.circle.fill")
                                 .font(.title2)
                                 .foregroundColor(.white)
                                 .shadow(radius: 2)
@@ -411,6 +561,10 @@ struct CachedImageCell: View {
                     Image(systemName: "video.fill")
                         .font(.caption2)
                         .foregroundColor(.orange)
+                } else if imageInfo.isLivePhoto {
+                    Image(systemName: "livephoto")
+                        .font(.caption2)
+                        .foregroundColor(.yellow)
                 }
                 Text(imageInfo.formattedSize)
                     .font(.caption2)
@@ -422,6 +576,16 @@ struct CachedImageCell: View {
         }
     }
     
+    private var cellIcon: String {
+        if imageInfo.isLivePhoto {
+            return "livephoto"
+        } else if imageInfo.isVideo {
+            return "video.fill"
+        } else {
+            return "photo"
+        }
+    }
+    
     private func loadThumbnail() {
         DispatchQueue.global(qos: .userInitiated).async {
             var loadedImage: UIImage?
@@ -430,7 +594,7 @@ struct CachedImageCell: View {
                 // 视频：提取第一帧作为缩略图
                 loadedImage = extractVideoThumbnail()
             } else {
-                // 图片：直接加载
+                // 图片或 Live Photo 图片部分：直接加载
                 if let data = try? Data(contentsOf: imageInfo.fileURL) {
                     loadedImage = UIImage(data: data)
                 }
@@ -486,6 +650,7 @@ struct CachedImageDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var videoURL: URL?
+    @State private var livePhoto: PHLivePhoto?
     @State private var showingDeleteAlert = false
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
@@ -496,7 +661,15 @@ struct CachedImageDetailView: View {
         NavigationView {
             VStack {
                 // 内容显示区域
-                if imageInfo.isVideo {
+                if imageInfo.isLivePhoto {
+                    // 🔥 Live Photo 显示
+                    if let livePhoto = livePhoto {
+                        LivePhotoView(livePhoto: livePhoto)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ProgressView("加载 Live Photo 中...")
+                    }
+                } else if imageInfo.isVideo {
                     // 视频播放器
                     if let url = videoURL {
                         VideoPlayerView(url: url)
@@ -577,7 +750,7 @@ struct CachedImageDetailView: View {
                         Text("类型:")
                             .foregroundColor(.secondary)
                         Spacer()
-                        Text(imageInfo.isVideo ? "视频" : "图片")
+                        Text(mediaTypeText)
                     }
                     
                     HStack {
@@ -605,7 +778,7 @@ struct CachedImageDetailView: View {
                 .cornerRadius(8)
                 .padding()
             }
-            .navigationTitle(imageInfo.isVideo ? "视频详情" : "图片详情")
+            .navigationTitle(detailTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -633,7 +806,9 @@ struct CachedImageDetailView: View {
             }
         }
         .onAppear {
-            if imageInfo.isVideo {
+            if imageInfo.isLivePhoto {
+                loadLivePhoto()
+            } else if imageInfo.isVideo {
                 loadVideo()
             } else {
                 loadImage()
@@ -645,6 +820,26 @@ struct CachedImageDetailView: View {
         }
     }
     
+    private var detailTitle: String {
+        if imageInfo.isLivePhoto {
+            return "Live Photo 详情"
+        } else if imageInfo.isVideo {
+            return "视频详情"
+        } else {
+            return "图片详情"
+        }
+    }
+    
+    private var mediaTypeText: String {
+        if imageInfo.isLivePhoto {
+            return "Live Photo"
+        } else if imageInfo.isVideo {
+            return "视频"
+        } else {
+            return "图片"
+        }
+    }
+    
     private func loadImage() {
         DispatchQueue.global(qos: .userInitiated).async {
             if let data = try? Data(contentsOf: imageInfo.fileURL),
@@ -652,6 +847,94 @@ struct CachedImageDetailView: View {
                 DispatchQueue.main.async {
                     self.image = uiImage
                 }
+            }
+        }
+    }
+    
+    private func loadLivePhoto() {
+        print("📷 开始加载 Live Photo 缓存...")
+        print("   图片文件: \(imageInfo.fileURL.path)")
+        print("   视频文件: \(imageInfo.videoFileURL?.path ?? "nil")")
+        
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let videoURL = imageInfo.videoFileURL else {
+                print("❌ Live Photo 视频文件 URL 为 nil")
+                return
+            }
+            
+            // 检查文件是否存在
+            let imageExists = FileManager.default.fileExists(atPath: imageInfo.fileURL.path)
+            let videoExists = FileManager.default.fileExists(atPath: videoURL.path)
+            print("   图片文件存在: \(imageExists)")
+            print("   视频文件存在: \(videoExists)")
+            
+            guard let imageData = try? Data(contentsOf: imageInfo.fileURL),
+                  let videoData = try? Data(contentsOf: videoURL) else {
+                print("❌ 无法读取 Live Photo 数据")
+                return
+            }
+            
+            print("   图片数据大小: \(imageData.count) bytes")
+            print("   视频数据大小: \(videoData.count) bytes")
+            
+            // 写入临时文件
+            let tempDir = FileManager.default.temporaryDirectory
+            let imageTempURL = tempDir.appendingPathComponent(UUID().uuidString + ".heic")
+            let videoTempURL = tempDir.appendingPathComponent(UUID().uuidString + ".mov")
+            
+            do {
+                try imageData.write(to: imageTempURL)
+                try videoData.write(to: videoTempURL)
+                
+                print("   临时文件已创建:")
+                print("     图片: \(imageTempURL.path)")
+                print("     视频: \(videoTempURL.path)")
+                
+                // 🔥 保存临时 URL 用于后续清理
+                let savedImageTempURL = imageTempURL
+                let savedVideoTempURL = videoTempURL
+                
+                // 创建 PHLivePhoto
+                PHLivePhoto.request(
+                    withResourceFileURLs: [imageTempURL, videoTempURL],
+                    placeholderImage: UIImage(data: imageData),
+                    targetSize: .zero,
+                    contentMode: .aspectFit
+                ) { livePhoto, info in
+                    print("   PHLivePhoto.request 回调:")
+                    print("     livePhoto: \(livePhoto != nil ? "有效" : "nil")")
+                    print("     info: \(info)")
+                    
+                    if let error = info[PHLivePhotoInfoErrorKey] as? Error {
+                        print("❌ Live Photo 创建错误: \(error)")
+                        // 清理临时文件
+                        try? FileManager.default.removeItem(at: savedImageTempURL)
+                        try? FileManager.default.removeItem(at: savedVideoTempURL)
+                        return
+                    }
+                    
+                    if let livePhoto = livePhoto {
+                        let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? Bool) ?? false
+                        print("     isDegraded: \(isDegraded)")
+                        
+                        // 🔥 即使是 degraded 版本也先显示，等待最终版本
+                        DispatchQueue.main.async {
+                            self.livePhoto = livePhoto
+                            print("✅ Live Photo 已加载 (degraded: \(isDegraded))")
+                        }
+                        
+                        // 🔥 只有在非 degraded 版本时才清理临时文件
+                        if !isDegraded {
+                            // 延迟清理，确保 PHLivePhoto 已完全加载
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                                try? FileManager.default.removeItem(at: savedImageTempURL)
+                                try? FileManager.default.removeItem(at: savedVideoTempURL)
+                            }
+                        }
+                    }
+                }
+            } catch {
+                print("❌ 加载 Live Photo 失败: \(error)")
             }
         }
     }

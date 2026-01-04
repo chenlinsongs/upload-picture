@@ -6,7 +6,7 @@ enum FileSystemItemType: String, Codable {
     case folder
     case image
     case video
-    case livePhoto
+    case livePhoto = "livephoto"  // 🔥 服务端返回的是小写
 }
 
 /// 文件系统项（文件夹或文件）
@@ -31,6 +31,11 @@ struct FileSystemItem: Identifiable, Codable {
     var creationDate: Int64?  // 改为Int64，接收毫秒时间戳
     var hasEXIF: Bool?
     
+    // 🔥 Live Photo 特有属性
+    var videoUrl: String?       // Live Photo 的视频下载地址
+    var imageFileName: String?  // 原始图片文件名
+    var videoFileName: String?  // 原始视频文件名
+    
     // 客户端状态（不参与序列化）
     var thumbnailImage: Image?
     var isLoading: Bool = false
@@ -41,6 +46,7 @@ struct FileSystemItem: Identifiable, Codable {
         case itemCount, totalSize
         case fileSize, thumbnailUrl, fullUrl
         case width, height, duration, creationDate, hasEXIF
+        case videoUrl, imageFileName, videoFileName  // 🔥 Live Photo 字段
     }
     
     // 是否是文件夹
