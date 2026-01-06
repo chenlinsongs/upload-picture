@@ -215,10 +215,83 @@ struct CustomMediaPicker: View {
                 }
             }
             
-            print("🔍 照片库统计：")
-            print("   - 照片数量: \(allPhotos.count)")
-            print("   - 视频数量: \(allVideos.count)")
-            print("   - 总媒体数: \(allAssets.count)")
+            // 🔥 额外检查：获取所有类型的资源
+            let allAudio = PHAsset.fetchAssets(with: .audio, options: fetchOptions)
+            
+            // 🔥 检查不包含隐藏和连拍的数量（用于对比）
+            let basicOptions = PHFetchOptions()
+            basicOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let basicAssets = PHAsset.fetchAssets(with: basicOptions)
+            
+            // 🔥 统计连拍照片
+            var burstCount = 0
+            var burstRepresentativeCount = 0
+            allAssets.enumerateObjects { asset, _, _ in
+                if asset.representsBurst {
+                    burstRepresentativeCount += 1
+                }
+                if asset.burstIdentifier != nil {
+                    burstCount += 1
+                }
+            }
+            
+            print("🔍 照片库详细统计：")
+            print("   📷 照片数量: \(allPhotos.count)")
+            print("   🎬 视频数量: \(allVideos.count)")
+            print("   🎵 音频数量: \(allAudio.count)")
+            print("   📊 总媒体数: \(allAssets.count)")
+            print("   📸 基础获取(无隐藏/连拍): \(basicAssets.count) 个")
+            print("   🔄 连拍照片: \(burstCount) 个 (代表: \(burstRepresentativeCount) 个)")
+            print("   ➕ 因包含连拍/隐藏增加: \(allAssets.count - basicAssets.count) 个")
+            
+            // 🔥 检查系统相册计数
+            print("\n📱 系统智能相册详细：")
+            let allSmartAlbumTypes: [(PHAssetCollectionSubtype, String)] = [
+                (.smartAlbumUserLibrary, "所有照片"),
+                (.smartAlbumFavorites, "收藏"),
+                (.smartAlbumRecentlyAdded, "最近添加"),
+                (.smartAlbumVideos, "视频"),
+                (.smartAlbumSelfPortraits, "自拍"),
+                (.smartAlbumScreenshots, "截屏"),
+                (.smartAlbumLivePhotos, "Live Photos"),
+                (.smartAlbumPanoramas, "全景照片"),
+                (.smartAlbumSlomoVideos, "慢动作"),
+                (.smartAlbumTimelapses, "延时摄影"),
+                (.smartAlbumBursts, "连拍快照"),
+                (.smartAlbumAllHidden, "已隐藏"),
+                (.smartAlbumAnimated, "动图"),
+                (.smartAlbumLongExposures, "长曝光"),
+                (.smartAlbumRAW, "RAW"),
+                (.smartAlbumCinematic, "电影效果"),
+            ]
+            
+            for (subtype, name) in allSmartAlbumTypes {
+                let albums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: subtype, options: nil)
+                if let album = albums.firstObject {
+                    let count = PHAsset.fetchAssets(in: album, options: nil).count
+                    if count > 0 {
+                        print("   - \(name): \(count)")
+                    }
+                }
+            }
+            
+            // 🔥 iCloud 共享相册
+            print("\n☁️ iCloud 共享相册：")
+            let sharedAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
+            var totalShared = 0
+            sharedAlbums.enumerateObjects { collection, _, _ in
+                let count = PHAsset.fetchAssets(in: collection, options: nil).count
+                if count > 0 {
+                    print("   - \(collection.localizedTitle ?? "未命名"): \(count)")
+                    totalShared += count
+                }
+            }
+            print("   共享相册总计: \(totalShared) 个")
+            
+            print("\n📈 差异分析：")
+            print("   代码获取: \(allAssets.count) 个")
+            print("   共享相册: \(totalShared) 个（可能不在主库中）")
+            print("   ⚠️ 注意: 最近删除的照片无法通过 API 访问，可能是差异来源")
             
             // 🔍 检查所有相册
             
@@ -239,33 +312,6 @@ struct CustomMediaPicker: View {
                 }
             }
             
-            // 🔍 特别检查隐藏和删除的照片
-            print("\n🔐 特殊相册检查：")
-            let hiddenAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumAllHidden, options: nil)
-            if let hidden = hiddenAlbum.firstObject {
-                let hiddenCount = PHAsset.fetchAssets(in: hidden, options: nil).count
-                print("   - 已隐藏: \(hiddenCount) 个项目")
-            }
-            
-            let recentlyDeletedAlbum = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumRecentlyAdded, options: nil)
-            if let recentlyAdded = recentlyDeletedAlbum.firstObject {
-                let recentlyAddedCount = PHAsset.fetchAssets(in: recentlyAdded, options: nil).count
-                print("   - 最近添加: \(recentlyAddedCount) 个项目")
-            }
-            
-            // 检查共享相册
-            let sharedAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
-            print("   - iCloud 共享相册: \(sharedAlbums.count) 个")
-            var sharedCount = 0
-            sharedAlbums.enumerateObjects { collection, _, _ in
-                let count = PHAsset.fetchAssets(in: collection, options: nil).count
-                sharedCount += count
-                if count > 0 {
-                    print("     • \(collection.localizedTitle ?? "未命名"): \(count) 个")
-                }
-            }
-            print("   - 共享照片总数: \(sharedCount) 个")
-            print("")
             
             // 🔑 方法3: 终极方案 - 如果以上方法仍不够，合并所有相册的照片
             if allAssets.count < 1200 {  // 如果少于1200，可能遗漏了照片
@@ -346,9 +392,16 @@ struct CustomMediaPicker: View {
                 assets.append(asset)
             }
             
+            // 🔥 按创建时间倒序排序（最新的在前面）
+            assets.sort { asset1, asset2 in
+                let date1 = asset1.creationDate ?? Date.distantPast
+                let date2 = asset2.creationDate ?? Date.distantPast
+                return date1 > date2  // 倒序：新的在前
+            }
+            
             await MainActor.run {
                 self.allAssets = assets
-                print("📸 相册加载完成：共 \(assets.count) 个媒体资源")
+                print("📸 相册加载完成：共 \(assets.count) 个媒体资源（按时间倒序排列）")
                 self.isLoading = false
             }
             

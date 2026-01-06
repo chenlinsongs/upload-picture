@@ -21,6 +21,7 @@ struct UploadFolderSelectionView: View {
     @State private var showCreateFolder = false
     @State private var newFolderName = ""
     @State private var isCreating = false
+    @State private var selectedFolder: UploadFolderInfo?  // 当前选中的文件夹
     
     var body: some View {
         NavigationView {
@@ -45,6 +46,38 @@ struct UploadFolderSelectionView: View {
                     errorView(error)
                 } else {
                     folderListView
+                }
+                
+                // 底部确认按钮
+                if !isLoading && errorMessage == nil {
+                    VStack(spacing: 12) {
+                        Divider()
+                        
+                        if let folder = selectedFolder {
+                            Text("已选择: \(folder.name)")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        Button {
+                            confirmSelection()
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.up.circle.fill")
+                                Text("开始上传")
+                            }
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                            .background(selectedFolder != nil ? Color.blue : Color.gray.opacity(0.3))
+                            .foregroundColor(.white)
+                            .cornerRadius(12)
+                        }
+                        .disabled(selectedFolder == nil)
+                        .padding(.horizontal)
+                        .padding(.bottom)
+                    }
+                    .background(Color(.systemBackground))
                 }
             }
             .navigationTitle("选择文件夹")
@@ -97,8 +130,10 @@ struct UploadFolderSelectionView: View {
     }
     
     private func folderRow(_ folder: UploadFolderInfo) -> some View {
-        Button {
-            selectFolder(folder)
+        let isSelected = selectedFolder?.path == folder.path
+        
+        return Button {
+            selectedFolder = folder
         } label: {
             HStack {
                 Image(systemName: folder.isRoot ? "house.fill" : "folder.fill")
@@ -118,11 +153,19 @@ struct UploadFolderSelectionView: View {
                 
                 Spacer()
                 
-                Image(systemName: "chevron.right")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
+                // 选中标记
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.blue)
+                        .font(.title3)
+                } else {
+                    Image(systemName: "circle")
+                        .foregroundColor(.secondary.opacity(0.5))
+                        .font(.title3)
+                }
             }
         }
+        .listRowBackground(isSelected ? Color.blue.opacity(0.1) : Color.clear)
     }
     
     private func errorView(_ error: String) -> some View {
@@ -150,8 +193,9 @@ struct UploadFolderSelectionView: View {
     
     // MARK: - 逻辑方法
     
-    private func selectFolder(_ folder: UploadFolderInfo) {
-        print("📂 选择文件夹: \(folder.name) (路径: \(folder.path))")
+    private func confirmSelection() {
+        guard let folder = selectedFolder else { return }
+        print("📂 确认选择文件夹: \(folder.name) (路径: \(folder.path))")
         onFolderSelected(folder.path, folder.name)
         dismiss()
     }
@@ -276,10 +320,11 @@ struct UploadFolderSelectionView: View {
                let folderName = json?["name"] as? String {
                 print("✅ 文件夹创建成功: \(folderName)")
                 
-                // 自动选择新创建的文件夹并开始上传
+                // 刷新列表并自动选中新创建的文件夹
+                await fetchFolders()
                 await MainActor.run {
-                    onFolderSelected(path, folderName)
-                    dismiss()
+                    // 选中新创建的文件夹
+                    selectedFolder = UploadFolderInfo(name: folderName, path: path, isRoot: false, fileCount: 0)
                 }
             } else {
                 let error = json?["error"] as? String ?? "未知错误"
