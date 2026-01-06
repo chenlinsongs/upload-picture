@@ -1,14 +1,19 @@
 import SwiftUI
 
-/// 上传文件夹设置视图
-/// 允许用户选择或创建上传目标文件夹
-struct UploadFolderSettingsView: View {
+/// 上传文件夹选择视图（用于上传流程）
+/// 在选择服务器后弹出，让用户选择或创建上传目标文件夹
+struct UploadFolderSelectionView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var uploadSettings = UploadSettings.shared
     
     /// 服务器地址
     let serverHost: String
     let serverPort: String
+    
+    /// 选择文件夹后的回调
+    let onFolderSelected: (String, String) -> Void  // (path, name)
+    
+    /// 取消选择的回调
+    let onCancel: () -> Void
     
     @State private var folders: [UploadFolderInfo] = []
     @State private var isLoading = false
@@ -20,20 +25,34 @@ struct UploadFolderSettingsView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
+                // 提示信息
+                HStack {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundColor(.blue)
+                    Text("请选择上传目标文件夹")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding()
+                .background(Color(.systemGroupedBackground))
+                
                 if isLoading {
+                    Spacer()
                     ProgressView("加载文件夹列表...")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Spacer()
                 } else if let error = errorMessage {
                     errorView(error)
                 } else {
                     folderListView
                 }
             }
-            .navigationTitle("上传文件夹")
+            .navigationTitle("选择文件夹")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") {
+                        onCancel()
                         dismiss()
                     }
                 }
@@ -58,12 +77,7 @@ struct UploadFolderSettingsView: View {
                 Text("请输入新文件夹的名称")
             }
             .onAppear {
-                // 🔥 每次视图出现时都强制刷新，确保文件计数是最新的
                 loadFolders()
-            }
-            .onDisappear {
-                // 清空缓存，确保下次打开时重新加载
-                folders = []
             }
         }
     }
@@ -72,14 +86,8 @@ struct UploadFolderSettingsView: View {
     
     private var folderListView: some View {
         List {
-            Section {
-                ForEach(folders) { folder in
-                    folderRow(folder)
-                }
-            } header: {
-                Text("选择上传目标文件夹")
-            } footer: {
-                Text("所有照片、视频和 Live Photo 都将上传到选择的文件夹中")
+            ForEach(folders) { folder in
+                folderRow(folder)
             }
         }
         .listStyle(.insetGrouped)
@@ -110,10 +118,9 @@ struct UploadFolderSettingsView: View {
                 
                 Spacer()
                 
-                if isCurrentFolder(folder) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                }
+                Image(systemName: "chevron.right")
+                    .foregroundColor(.secondary)
+                    .font(.caption)
             }
         }
     }
@@ -143,17 +150,14 @@ struct UploadFolderSettingsView: View {
     
     // MARK: - 逻辑方法
     
-    private func isCurrentFolder(_ folder: UploadFolderInfo) -> Bool {
-        return uploadSettings.uploadFolder == folder.path
-    }
-    
     private func selectFolder(_ folder: UploadFolderInfo) {
-        uploadSettings.setUploadFolder(path: folder.path, name: folder.name)
+        print("📂 选择文件夹: \(folder.name) (路径: \(folder.path))")
+        onFolderSelected(folder.path, folder.name)
         dismiss()
     }
     
     private func loadFolders() {
-        print("📂 [UploadFolderSettingsView] loadFolders() 被调用")
+        print("📂 [UploadFolderSelectionView] loadFolders() 被调用")
         isLoading = true
         errorMessage = nil
         
@@ -185,7 +189,7 @@ struct UploadFolderSettingsView: View {
         }
         
         do {
-            // 🔥 禁用缓存，确保每次获取最新数据
+            // 禁用缓存，确保每次获取最新数据
             var request = URLRequest(url: url)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -216,7 +220,7 @@ struct UploadFolderSettingsView: View {
                 return UploadFolderInfo(name: name, path: path, isRoot: isRoot, fileCount: fileCount)
             }
             
-            print("📂 [UploadFolderSettingsView] 加载了 \(loadedFolders.count) 个文件夹")
+            print("📂 [UploadFolderSelectionView] 加载了 \(loadedFolders.count) 个文件夹")
             
             await MainActor.run {
                 self.folders = loadedFolders
@@ -272,16 +276,16 @@ struct UploadFolderSettingsView: View {
                let folderName = json?["name"] as? String {
                 print("✅ 文件夹创建成功: \(folderName)")
                 
-                // 刷新列表并选择新创建的文件夹
-                await fetchFolders()
-                
+                // 自动选择新创建的文件夹并开始上传
                 await MainActor.run {
-                    // 自动选择新创建的文件夹
-                    uploadSettings.setUploadFolder(path: path, name: folderName)
+                    onFolderSelected(path, folderName)
+                    dismiss()
                 }
             } else {
                 let error = json?["error"] as? String ?? "未知错误"
                 print("❌ 创建文件夹失败: \(error)")
+                // 刷新列表
+                await fetchFolders()
             }
             
         } catch {
@@ -295,6 +299,15 @@ struct UploadFolderSettingsView: View {
 }
 
 #Preview {
-    UploadFolderSettingsView(serverHost: "192.168.1.100", serverPort: "49153")
+    UploadFolderSelectionView(
+        serverHost: "192.168.1.100",
+        serverPort: "50000",
+        onFolderSelected: { path, name in
+            print("Selected: \(name) at \(path)")
+        },
+        onCancel: {
+            print("Cancelled")
+        }
+    )
 }
 

@@ -16,7 +16,7 @@ struct ServerSelectionView: View {
 
     @State private var showManualInput: Bool = false
     @State private var manualIP: String = ""
-    @State private var manualPort: String = "49153"
+    @State private var manualPort: String = "50000"
     @State private var testResult: String = ""
     @State private var isTesting: Bool = false
     @State private var showConfirmButton: Bool = false
@@ -163,7 +163,7 @@ struct ServerSelectionView: View {
                                     Text("端口")
                                         .font(.subheadline)
                                         .foregroundColor(.secondary)
-                                    TextField("49153", text: $manualPort)
+                                    TextField("50000", text: $manualPort)
                                         .font(.body)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 14)
@@ -368,18 +368,18 @@ struct ServerSelectionView: View {
             print("⏸️ 已自动停止扫描")
         }
         
-        // 根据模式决定是否触发上传
+        // 根据模式决定下一步
         if triggerUpload {
-            shouldStartUpload = true
-            toastMessage = "开始上传到 \(server.userName)"
-            print("🚀 触发上传并显示Toast")
+            shouldStartUpload = true  // 触发下一步（文件夹选择）
+            // 🔥 不在这里显示 toast，等文件夹选择完成后再显示
+            print("🚀 服务器选择完成，进入文件夹选择")
         } else {
             toastMessage = "已连接到 \(server.userName)"
+            showToast = true  // 🔥 只在浏览模式下显示 toast
             print("🌐 浏览模式：仅选择服务器，不触发上传")
         }
         
         isPresented = false
-        showToast = true
     }
     
     // 🔥 从剪贴板粘贴
@@ -485,17 +485,17 @@ struct ServerSelectionView: View {
         // 获取服务器显示名称（优先使用用户名，否则使用 IP）
         let serverDisplayName = selectedServer?.userName ?? manualIP
         
-        // 根据模式决定是否触发上传
+        // 根据模式决定下一步
         if triggerUpload {
-            shouldStartUpload = true
-            toastMessage = "开始上传到 \(serverDisplayName)"
-            print("🚀 手动配置服务器，触发上传并显示Toast")
+            shouldStartUpload = true  // 触发下一步（文件夹选择）
+            // 🔥 不在这里显示 toast，等文件夹选择完成后再显示
+            print("🚀 手动配置服务器完成，进入文件夹选择")
         } else {
             toastMessage = "已连接到 \(serverDisplayName)"
+            showToast = true  // 🔥 只在浏览模式下显示 toast
             print("🌐 浏览模式：手动配置服务器，不触发上传")
         }
         
         isPresented = false
-        showToast = true
     }
 }

@@ -11,7 +11,7 @@ class ServerDiscoveryManager: ObservableObject {
     @Published var scannedIPCount: Int = 0
     @Published var totalIPCount: Int = 0
     
-    private let portRange = 49153...49155  // 端口范围（3个端口：49153, 49154, 49155）
+    private let portRange = 50000...50002  // 端口范围（3个端口：50000, 50001, 50002）
     private var scanTask: Task<Void, Never>?
     private let maxScanHosts = 5000  // 最大扫描主机数（防止内存溢出）
     private let maxConcurrentScans = 50  // 最大并发扫描数（加快扫描速度）
@@ -454,12 +454,12 @@ class ServerDiscoveryManager: ObservableObject {
                 print("🎯 优先扫描已配置的服务器: \(priorityIP)")
             }
             
-            // 使用并发扫描（带并发控制）- 优先扫描49153端口
+            // 使用并发扫描（带并发控制）- 优先扫描50000端口
             let semaphore = AsyncSemaphore(value: maxConcurrentScans)
             print("🚦 创建新的信号量，并发数: \(maxConcurrentScans)")
-            print("🎯 扫描策略：优先扫描端口49153，逐端口扫描所有IP")
+            print("🎯 扫描策略：优先扫描端口50000，逐端口扫描所有IP")
             
-            // 外层循环端口，内层循环IP - 优先扫描49153端口的所有IP
+            // 外层循环端口，内层循环IP - 优先扫描50000端口的所有IP
             for port in portRange {
                 // 如果已经找到服务器且任务被取消，提前退出
                 if Task.isCancelled {

@@ -32,7 +32,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1682"
             endingLineNumber = "1682"
-            landmarkName = "loadMediaFallback(photoItem:fileName:)"
+            landmarkName = "loadMediaFromAsset(asset:photoItem:fileName:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -48,7 +48,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1705"
             endingLineNumber = "1705"
-            landmarkName = "loadFullData(for:)"
+            landmarkName = "loadMediaFallback(photoItem:fileName:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -80,8 +80,8 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "2500"
             endingLineNumber = "2500"
-            landmarkName = "ContentView"
-            landmarkType = "14">
+            landmarkName = "checkFileExists(fileName:fileType:)"
+            landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
    </Breakpoints>

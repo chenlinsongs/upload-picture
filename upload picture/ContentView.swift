@@ -106,13 +106,14 @@ struct ContentView: View {
     @State private var selectedServer: ServerInfo?
     @State private var showServerSelection: Bool = false
     @State private var shouldStartUpload: Bool = false
+    @State private var showFolderSelection: Bool = false  // 🔥 新增：显示文件夹选择
     @State private var showToast: Bool = false
     @State private var toastMessage: String = ""
     @State private var showSettings: Bool = false
     
     // 服务器配置 - 可手动指定或通过服务器发现自动获取
     @State private var serverHost = ""  // 不再硬编码默认IP，避免网络切换后仍使用旧IP
-    @State private var serverPort = "49153"  // 默认端口
+    @State private var serverPort = "50000"  // 默认端口
     
     // 🔥 上传设置
     @ObservedObject private var uploadSettings = UploadSettings.shared
@@ -120,19 +121,19 @@ struct ContentView: View {
     // 服务器上传接口URL（自动使用上面配置的IP和端口，并附加 folder 参数）
     private var serverURL: URL {
         guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload")!
+            return URL(string: "http://localhost:50000/image/upload")!
         }
         return buildUploadURL(endpoint: "/image/upload")
     }
     private var livePhotoUploadURL: URL {
         guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload-livephoto")!
+            return URL(string: "http://localhost:50000/image/upload-livephoto")!
         }
         return buildUploadURL(endpoint: "/image/upload-livephoto")
     }
     private var videoUploadURL: URL {
         guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/upload-video")!
+            return URL(string: "http://localhost:50000/image/upload-video")!
         }
         return buildUploadURL(endpoint: "/image/upload-video")
     }
@@ -152,7 +153,7 @@ struct ContentView: View {
     }
     private var checkFileExistsURL: URL {
         guard !serverHost.isEmpty else {
-            return URL(string: "http://localhost:49153/image/check-exists")!
+            return URL(string: "http://localhost:50000/image/check-exists")!
         }
         return URL(string: "http://\(serverHost):\(serverPort)/image/check-exists")!
     }
@@ -217,17 +218,35 @@ struct ContentView: View {
                 serverHost: $serverHost,
                 serverPort: $serverPort,
                 isPresented: $showServerSelection,
-                shouldStartUpload: $shouldStartUpload,
+                shouldStartUpload: $showFolderSelection,  // 🔥 选择服务器后触发文件夹选择
                 showToast: $showToast,
                 toastMessage: $toastMessage
+            )
+        }
+        // 🔥 新增：文件夹选择 Sheet
+        .sheet(isPresented: $showFolderSelection) {
+            UploadFolderSelectionView(
+                serverHost: serverHost,
+                serverPort: serverPort,
+                onFolderSelected: { folderPath, folderName in
+                    // 保存选择的文件夹
+                    UploadSettings.shared.setUploadFolder(path: folderPath, name: folderName)
+                    // 显示 toast 提示
+                    toastMessage = "开始上传到 \(folderName)"
+                    showToast = true
+                    // 开始上传
+                    shouldStartUpload = true
+                },
+                onCancel: {
+                    // 用户取消，不上传
+                    print("用户取消了文件夹选择")
+                }
             )
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(
                 maxConcurrentUploads: $maxConcurrentUploads,
-                isPresented: $showSettings,
-                serverHost: serverHost,
-                serverPort: serverPort
+                isPresented: $showSettings
             )
         }
         .onChange(of: shouldStartUpload) { newValue in

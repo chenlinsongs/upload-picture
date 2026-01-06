@@ -4,35 +4,11 @@ struct SettingsView: View {
     @Binding var maxConcurrentUploads: Int
     @Binding var isPresented: Bool
     @State private var showingCacheManagement = false
-    @State private var showingFolderSettings = false
-    @State private var folderSettingsRefreshId = UUID()  // 🔥 用于强制刷新文件夹设置视图
-    @ObservedObject private var uploadSettings = UploadSettings.shared
-    
-    /// 服务器地址（用于获取文件夹列表）
-    var serverHost: String = ""
-    var serverPort: String = ""
     
     var body: some View {
         NavigationView {
             Form {
                 Section(header: Text("上传设置")) {
-                    // 🔥 上传文件夹设置
-                    Button(action: {
-                        folderSettingsRefreshId = UUID()  // 每次打开时重置 ID，强制刷新
-                        showingFolderSettings = true
-                    }) {
-                        HStack {
-                            Label("上传文件夹", systemImage: "folder")
-                            Spacer()
-                            Text(uploadSettings.displayText)
-                                .foregroundColor(.secondary)
-                            Image(systemName: "chevron.right")
-                                .foregroundColor(.secondary)
-                                .font(.caption)
-                        }
-                        .foregroundColor(.primary)
-                    }
-                    
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("并发上传数")
@@ -102,10 +78,6 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showingCacheManagement) {
                 CacheManagementView()
-            }
-            .sheet(isPresented: $showingFolderSettings) {
-                UploadFolderSettingsView(serverHost: serverHost, serverPort: serverPort)
-                    .id(folderSettingsRefreshId)  // 🔥 使用 ID 强制每次重新创建视图
             }
         }
     }
