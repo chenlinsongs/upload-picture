@@ -440,135 +440,99 @@ struct ContentView: View {
                 
 
                 
-                // 批量上传按钮
-                VStack(spacing: 10) {
+                // 批量上传按钮（紧凑布局）
+                VStack(spacing: 6) {
                     if isUploading {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
+                            // 进度条
                             ProgressView(value: Double(uploadedCount), total: Double(totalCount))
                                 .progressViewStyle(.linear)
                             
-                            Text("\(uploadedCount) / \(totalCount) 已处理")
-                                .font(.headline)
-                                .foregroundColor(.primary)
-                            
-                            HStack(spacing: 16) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundColor(.green)
-                                            .font(.caption)
-                                        Text("新上传: \(successCount)")
-                                            .font(.caption)
-                                            .foregroundColor(.green)
-                                    }
-                                    
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "checkmark.circle")
-                                            .foregroundColor(.blue)
-                                            .font(.caption)
-                                        Text("已存在: \(existingCount)")
-                                            .font(.caption)
-                                            .foregroundColor(.blue)
-                                    }
-                                }
+                            // 进度文字 + 统计信息（一行，有文字说明）
+                            HStack(spacing: 0) {
+                                Text("\(uploadedCount)/\(totalCount)")
+                                    .font(.caption)
+                                    .fontWeight(.medium)
                                 
                                 Spacer()
                                 
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    HStack(spacing: 4) {
-                                        Text("总成功: \(successCount + existingCount)")
-                                            .font(.caption)
-                                            .foregroundColor(.green)
-                                            .fontWeight(.semibold)
-                                        Image(systemName: "arrow.up.circle.fill")
-                                            .foregroundColor(.green)
-                                            .font(.caption)
-                                    }
+                                HStack(spacing: 10) {
+                                    Text("上传:\(successCount)")
+                                        .font(.caption2)
+                                        .foregroundColor(.green)
+                                    
+                                    Text("已存在:\(existingCount)")
+                                        .font(.caption2)
+                                        .foregroundColor(.blue)
                                     
                                     if failedCount > 0 {
-                                        HStack(spacing: 4) {
-                                            Text("失败: \(failedCount)")
-                                                .font(.caption)
-                                                .foregroundColor(.red)
-                                            Image(systemName: "xmark.circle.fill")
-                                                .foregroundColor(.red)
-                                                .font(.caption)
-                                        }
+                                        Text("失败:\(failedCount)")
+                                            .font(.caption2)
+                                            .foregroundColor(.red)
                                     }
                                 }
                             }
-                            .padding(.horizontal, 8)
                             
-                            Text("并发数: \(maxConcurrentUploads)")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                            // 📊 加载信息（固定高度，避免闪烁）
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundColor(.orange)
+                                    .font(.system(size: 10))
+                                Text(loadingFilesSnapshot.isEmpty ? "等待加载..." : "正在加载(\(loadingFilesSnapshot.count)个)")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                
+                                Spacer()
+                                
+                                Text("内存:\(getCurrentMemoryUsage())")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
                             
-                            // 📊 正在加载的文件列表（内存监控）- 使用快照避免频繁刷新
-                            if !loadingFilesSnapshot.isEmpty {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Divider()
-                                        .padding(.vertical, 4)
-                                    
-                                    HStack {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .foregroundColor(.orange)
-                                            .font(.caption)
-                                        Text("正在加载 (\(loadingFilesSnapshot.count)个文件)")
-                                            .font(.caption)
-                                            .fontWeight(.semibold)
-                                            .foregroundColor(.orange)
-                                        
-                                        Spacer()
-                                        
-                                        Text(getCurrentMemoryUsage())
+                            // 🔥 文件列表：固定高度区域，避免布局抖动
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    if loadingFilesSnapshot.isEmpty {
+                                        // 占位符，保持固定高度
+                                        Text("处理中...")
                                             .font(.caption2)
-                                            .foregroundColor(.secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.orange.opacity(0.1))
+                                            .foregroundColor(.gray.opacity(0.5))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.gray.opacity(0.05))
                                             .cornerRadius(4)
-                                    }
-                                    
-                                    ForEach(loadingFilesSnapshot, id: \.fileName) { info in
-                                        HStack(spacing: 8) {
-                                            Image(systemName: info.fileType == "视频" ? "video.fill" : (info.fileType == "图片" ? "photo.fill" : "livephoto"))
-                                                .font(.caption2)
-                                                .foregroundColor(.orange)
-                                            
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(info.fileName)
+                                    } else {
+                                        ForEach(loadingFilesSnapshot.prefix(5), id: \.fileName) { info in
+                                            HStack(spacing: 4) {
+                                                Image(systemName: info.fileType == "视频" ? "video.fill" : (info.fileType == "图片" ? "photo.fill" : "livephoto"))
+                                                    .font(.system(size: 9))
+                                                    .foregroundColor(.orange)
+                                                
+                                                Text(String(info.fileName.prefix(10)))
                                                     .font(.caption2)
                                                     .lineLimit(1)
-                                                
-                                                HStack(spacing: 6) {
-                                                    Text(info.formattedSize)
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                    
-                                                    Text("•")
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                    
-                                                    Text(info.loadingDuration)
-                                                        .font(.caption2)
-                                                        .foregroundColor(.secondary)
-                                                }
                                             }
-                                            
-                                            Spacer()
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 4)
+                                            .background(Color.orange.opacity(0.08))
+                                            .cornerRadius(4)
                                         }
-                                        .padding(.vertical, 2)
-                                        .padding(.horizontal, 8)
-                                        .background(Color.orange.opacity(0.05))
-                                        .cornerRadius(6)
+                                        
+                                        if loadingFilesSnapshot.count > 5 {
+                                            Text("+\(loadingFilesSnapshot.count - 5)")
+                                                .font(.caption2)
+                                                .foregroundColor(.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 4)
+                                        }
                                     }
                                 }
-                                .padding(.top, 8)
                             }
+                            .frame(height: 24)  // 🔥 固定高度，避免抖动
                         }
-                        .padding()
+                        .padding(10)
                         .background(Color.blue.opacity(0.05))
-                        .cornerRadius(12)
+                        .cornerRadius(8)
                     } else {
                         // 上传完成后显示总结
                         if uploadedCount > 0 && uploadedCount == totalCount {
@@ -3323,4 +3287,5 @@ struct ContentView: View {
 // CircularProgressView.swift (原第4467-4505行)
 // AirDropServerCard.swift (原第4507-4560行)
 // SettingsView.swift (原第4562-4630行)
+
 
