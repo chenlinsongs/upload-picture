@@ -98,6 +98,7 @@ struct ContentView: View {
     @State private var showUploadingList: Bool = false  // 🔥 显示正在上传的列表
     @State private var showPendingList: Bool = false  // 🔥 显示未上传的列表
     @State private var showCompletedList: Bool = false  // 🔥 显示已上传的列表
+    @State private var showClearConfirmation: Bool = false  // 🔥 显示清空确认对话框
     @StateObject private var pauseController = UploadPauseController()  // 🔥 暂停控制器（线程安全）
     
     // 🔥 文件存在性缓存（避免重复检查）
@@ -317,7 +318,7 @@ struct ContentView: View {
     // MARK: - 批量上传视图
     var batchUploadView: some View {
         VStack {
-            // 选择按钮
+            // 选择按钮（上传中且列表不为空时禁用）
             HStack(spacing: 12) {
                 PhotosPicker(selection: $selectedPhotoItems,
                             maxSelectionCount: 5000,  // 设置一个很大的数值（iOS 某些版本 nil 可能不生效）
@@ -329,9 +330,10 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundColor(.white)
                     .padding()
-                    .background(Color.blue)
+                    .background(isUploading && !mediaItems.isEmpty ? Color.gray : Color.blue)
                     .cornerRadius(10)
                 }
+                .disabled(isUploading && !mediaItems.isEmpty)  // 🔥 上传中且有项目时禁用
                 .onChange(of: selectedPhotoItems) {
                     // 重置上传状态，确保可以看到新选择的图片列表
                     isUploading = false
@@ -356,9 +358,10 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundColor(.white)
                     .padding()
-                    .background(Color.blue)
+                    .background(isUploading && !mediaItems.isEmpty ? Color.gray : Color.blue)
                     .cornerRadius(10)
                 }
+                .disabled(isUploading && !mediaItems.isEmpty)  // 🔥 上传中且有项目时禁用
             }
             .sheet(isPresented: $showCustomPicker) {
                 CustomMediaPicker { selectedAssets in
@@ -445,17 +448,53 @@ struct ContentView: View {
                 }
                 .padding(.top)
                 
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(mediaItems.indices, id: \.self) { index in
-                            MediaItemRow(item: mediaItems[index], index: index) {
-                                mediaItems.remove(at: index)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(mediaItems.indices, id: \.self) { index in
+                                MediaItemRow(item: mediaItems[index], index: index) {
+                                    mediaItems.remove(at: index)
+                                }
+                                .id(mediaItems[index].id)  // 🔥 添加 ID 用于滚动定位
+                            }
+                        }
+                        .padding()
+                    }
+                    .frame(maxHeight: 400)
+                    // 🔥 响应滚动到上传中的第一个项目
+                    .onChange(of: showUploadingList) { _, shouldScroll in
+                        if shouldScroll {
+                            showUploadingList = false
+                            if let firstUploading = mediaItems.first(where: { $0.uploadStatus == .uploading }) {
+                                withAnimation {
+                                    scrollProxy.scrollTo(firstUploading.id, anchor: .top)
+                                }
                             }
                         }
                     }
-                    .padding()
+                    // 🔥 响应滚动到待上传的第一个项目
+                    .onChange(of: showPendingList) { _, shouldScroll in
+                        if shouldScroll {
+                            showPendingList = false
+                            if let firstPending = mediaItems.first(where: { $0.uploadStatus == .pending }) {
+                                withAnimation {
+                                    scrollProxy.scrollTo(firstPending.id, anchor: .top)
+                                }
+                            }
+                        }
+                    }
+                    // 🔥 响应滚动到已上传的第一个项目
+                    .onChange(of: showCompletedList) { _, shouldScroll in
+                        if shouldScroll {
+                            showCompletedList = false
+                            if let firstCompleted = mediaItems.first(where: { $0.uploadStatus == .success }) {
+                                withAnimation {
+                                    scrollProxy.scrollTo(firstCompleted.id, anchor: .top)
+                                }
+                            }
+                        }
+                    }
                 }
-                .frame(maxHeight: 400)
                 
 
                 
@@ -463,45 +502,79 @@ struct ContentView: View {
                 VStack(spacing: 6) {
                     if isUploading {
                         VStack(spacing: 6) {
-                            // 🔥 控制栏：正在上传 | 暂停/播放 | 待上传
+                            // 🔥 控制栏：已上传 | 上传中 | 暂停/播放 | 待上传 | 清空（图标+文字，无数字）
                             HStack(spacing: 0) {
-                                // 左侧：查看正在上传的列表
+                                // 已上传（点击滚动到第一个已上传的项目）
+                                Button(action: { showCompletedList = true }) {
+                                    VStack(spacing: 2) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(.green)
+                                        Text("已上传")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                
+                                // 上传中（点击滚动到第一个正在上传的项目）
                                 Button(action: { showUploadingList = true }) {
                                     VStack(spacing: 2) {
                                         Image(systemName: "arrow.up.circle.fill")
                                             .font(.title3)
                                             .foregroundColor(.blue)
-                                        let uploadingCount = mediaItems.filter { $0.uploadStatus == .uploading }.count
-                                        Text("上传中(\(uploadingCount))")
+                                        Text("上传中")
                                             .font(.caption2)
                                             .foregroundColor(.secondary)
                                     }
                                 }
                                 .frame(maxWidth: .infinity)
                                 
-                                // 中间：暂停/播放按钮（大按钮）
+                                // 暂停/播放按钮
                                 Button(action: { isPaused ? resumeUpload() : pauseUpload() }) {
                                     Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
-                                        .font(.system(size: 44))
+                                        .font(.system(size: 36))
                                         .foregroundColor(isPaused ? .green : .orange)
                                 }
                                 .frame(maxWidth: .infinity)
                                 
-                                // 右侧：查看未上传的列表
+                                // 待上传（点击滚动到第一个待上传的项目）
                                 Button(action: { showPendingList = true }) {
                                     VStack(spacing: 2) {
                                         Image(systemName: "clock.circle.fill")
                                             .font(.title3)
                                             .foregroundColor(.gray)
-                                        let pendingCount = mediaItems.filter { $0.uploadStatus == .pending }.count
-                                        Text("待上传(\(pendingCount))")
+                                        Text("待上传")
                                             .font(.caption2)
                                             .foregroundColor(.secondary)
                                     }
                                 }
                                 .frame(maxWidth: .infinity)
+                                
+                                // 🔥 清空列表按钮（仅暂停时可用）
+                                Button(action: { showClearConfirmation = true }) {
+                                    VStack(spacing: 2) {
+                                        Image(systemName: "trash.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(isPaused ? .red : .gray.opacity(0.4))
+                                        Text("清空")
+                                            .font(.caption2)
+                                            .foregroundColor(isPaused ? .red : .gray.opacity(0.4))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .disabled(!isPaused)  // 只有暂停时才能点击
                             }
                             .padding(.vertical, 4)
+                            // 🔥 清空确认对话框
+                            .alert("确认清空", isPresented: $showClearConfirmation) {
+                                Button("取消", role: .cancel) { }
+                                Button("清空", role: .destructive) {
+                                    clearUploadList()
+                                }
+                            } message: {
+                                Text("清空后将移除所有待上传的图片，已上传成功的记录也会清除。确定要清空吗？")
+                            }
                             
                             // 进度条
                             ProgressView(value: Double(uploadedCount), total: Double(totalCount))
@@ -597,18 +670,7 @@ struct ContentView: View {
                         .padding(10)
                         .background(Color.blue.opacity(0.05))
                         .cornerRadius(8)
-                        // 🔥 Sheet: 正在上传的列表
-                        .sheet(isPresented: $showUploadingList) {
-                            uploadingListSheet
-                        }
-                        // 🔥 Sheet: 未上传的列表
-                        .sheet(isPresented: $showPendingList) {
-                            pendingListSheet
-                        }
-                        // 🔥 Sheet: 已上传的列表（可从主列表中点击已完成的项目访问）
-                        .sheet(isPresented: $showCompletedList) {
-                            completedListSheet
-                        }
+                        // 🔥 不再使用 Sheet，改为滚动到列表中对应的项目
                     } else {
                         // 上传完成后显示总结
                         if uploadedCount > 0 && uploadedCount == totalCount {
@@ -2243,6 +2305,33 @@ struct ContentView: View {
         uploadTask = Task {
             await batchUpload()
         }
+    }
+    
+    // 🔥 清空上传列表
+    private func clearUploadList() {
+        print("🗑️ 用户清空上传列表")
+        
+        // 重置所有状态
+        mediaItems.removeAll()
+        selectedPhotoItems.removeAll()
+        isUploading = false
+        isPaused = false
+        pauseController.resume()
+        uploadedCount = 0
+        totalCount = 0
+        successCount = 0
+        existingCount = 0
+        failedCount = 0
+        expectedMediaCount = 0
+        fileExistsCache.removeAll()
+        loadingFiles.removeAll()
+        loadingFilesSnapshot.removeAll()
+        
+        // 取消上传任务
+        uploadTask?.cancel()
+        uploadTask = nil
+        
+        print("✅ 上传列表已清空，可以重新选择照片")
     }
     
     // MARK: - 上传列表 Sheet 视图

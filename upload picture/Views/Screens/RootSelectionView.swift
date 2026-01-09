@@ -29,7 +29,7 @@ struct RootSelectionView: View {
                 .padding()
             }
             .navigationTitle("选择相册库")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)  // 🔥 使用 inline 模式，标题居中显示
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
