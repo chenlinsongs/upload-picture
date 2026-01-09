@@ -84,6 +84,7 @@ class ResumableUploadManager: ObservableObject {
         let uploadedChunks: Set<Int>
         let resumed: Bool
         let error: String?
+        let fileExists: Bool  // 🔥 新增：文件是否已存在
     }
     
     // MARK: - 私有属性
@@ -192,6 +193,14 @@ class ResumableUploadManager: ObservableObject {
             
             guard initResult.success else {
                 throw UploadError.initFailed(initResult.error ?? "未知错误")
+            }
+            
+            // 🔥 检查文件是否已存在，如果已存在则直接返回成功（不需要上传）
+            if initResult.fileExists {
+                print("   ✅ 文件已存在于服务器，跳过上传: \(actualFileName)")
+                await updateStatus(.completed)
+                await updateProgress(1.0)
+                return true  // 返回 true 表示"成功"（文件已存在也视为成功）
             }
             
             let taskInfo = UploadTaskInfo(
@@ -322,6 +331,7 @@ class ResumableUploadManager: ObservableObject {
         let totalChunks = json["totalChunks"] as? Int ?? 0
         let resumed = json["resumed"] as? Bool ?? false
         let error = json["error"] as? String
+        let fileExists = json["fileExists"] as? Bool ?? false  // 🔥 解析文件是否已存在
         
         // 解析已上传的分片
         var uploadedChunks = Set<Int>()
@@ -336,7 +346,8 @@ class ResumableUploadManager: ObservableObject {
             totalChunks: totalChunks,
             uploadedChunks: uploadedChunks,
             resumed: resumed,
-            error: error
+            error: error,
+            fileExists: fileExists
         )
     }
     

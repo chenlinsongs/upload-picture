@@ -7,6 +7,19 @@ import SystemConfiguration // 用于获取网络信息
 import Combine // 导入 Combine 框架以支持 ObservableObject
 import ImageIO // 用于读取和保留EXIF数据
 
+// MARK: - 上传暂停控制器（线程安全）
+class UploadPauseController: ObservableObject {
+    @Published var isPaused: Bool = false
+    
+    func pause() {
+        isPaused = true
+    }
+    
+    func resume() {
+        isPaused = false
+    }
+}
+
 // MARK: - 已提取到独立模块的类
 // ServerInfo → Models/ServerInfo.swift
 // MediaItem → Models/MediaItem.swift
@@ -80,6 +93,12 @@ struct ContentView: View {
     @State private var existingCount: Int = 0
     @State private var failedCount: Int = 0
     @State private var expectedMediaCount: Int = 0  // 记录期望加载的数量（支持两种选择方式）
+    @State private var isPaused: Bool = false  // 🔥 是否暂停上传
+    @State private var uploadTask: Task<Void, Never>?  // 🔥 上传任务引用
+    @State private var showUploadingList: Bool = false  // 🔥 显示正在上传的列表
+    @State private var showPendingList: Bool = false  // 🔥 显示未上传的列表
+    @State private var showCompletedList: Bool = false  // 🔥 显示已上传的列表
+    @StateObject private var pauseController = UploadPauseController()  // 🔥 暂停控制器（线程安全）
     
     // 🔥 文件存在性缓存（避免重复检查）
     @State private var fileExistsCache: [String: Bool] = [:]
@@ -444,6 +463,46 @@ struct ContentView: View {
                 VStack(spacing: 6) {
                     if isUploading {
                         VStack(spacing: 6) {
+                            // 🔥 控制栏：正在上传 | 暂停/播放 | 待上传
+                            HStack(spacing: 0) {
+                                // 左侧：查看正在上传的列表
+                                Button(action: { showUploadingList = true }) {
+                                    VStack(spacing: 2) {
+                                        Image(systemName: "arrow.up.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(.blue)
+                                        let uploadingCount = mediaItems.filter { $0.uploadStatus == .uploading }.count
+                                        Text("上传中(\(uploadingCount))")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                
+                                // 中间：暂停/播放按钮（大按钮）
+                                Button(action: { isPaused ? resumeUpload() : pauseUpload() }) {
+                                    Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                        .font(.system(size: 44))
+                                        .foregroundColor(isPaused ? .green : .orange)
+                                }
+                                .frame(maxWidth: .infinity)
+                                
+                                // 右侧：查看未上传的列表
+                                Button(action: { showPendingList = true }) {
+                                    VStack(spacing: 2) {
+                                        Image(systemName: "clock.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(.gray)
+                                        let pendingCount = mediaItems.filter { $0.uploadStatus == .pending }.count
+                                        Text("待上传(\(pendingCount))")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .padding(.vertical, 4)
+                            
                             // 进度条
                             ProgressView(value: Double(uploadedCount), total: Double(totalCount))
                                 .progressViewStyle(.linear)
@@ -453,6 +512,12 @@ struct ContentView: View {
                                 Text("\(uploadedCount)/\(totalCount)")
                                     .font(.caption)
                                     .fontWeight(.medium)
+                                
+                                if isPaused {
+                                    Text(" (已暂停)")
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
                                 
                                 Spacer()
                                 
@@ -493,7 +558,6 @@ struct ContentView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     if loadingFilesSnapshot.isEmpty {
-                                        // 占位符，保持固定高度
                                         Text("处理中...")
                                             .font(.caption2)
                                             .foregroundColor(.gray.opacity(0.5))
@@ -528,11 +592,23 @@ struct ContentView: View {
                                     }
                                 }
                             }
-                            .frame(height: 24)  // 🔥 固定高度，避免抖动
+                            .frame(height: 24)
                         }
                         .padding(10)
                         .background(Color.blue.opacity(0.05))
                         .cornerRadius(8)
+                        // 🔥 Sheet: 正在上传的列表
+                        .sheet(isPresented: $showUploadingList) {
+                            uploadingListSheet
+                        }
+                        // 🔥 Sheet: 未上传的列表
+                        .sheet(isPresented: $showPendingList) {
+                            pendingListSheet
+                        }
+                        // 🔥 Sheet: 已上传的列表（可从主列表中点击已完成的项目访问）
+                        .sheet(isPresented: $showCompletedList) {
+                            completedListSheet
+                        }
                     } else {
                         // 上传完成后显示总结
                         if uploadedCount > 0 && uploadedCount == totalCount {
@@ -2130,14 +2206,260 @@ struct ContentView: View {
         }
     }
     
+    // MARK: - 暂停/恢复上传
+    
+    private func pauseUpload() {
+        print("⏸️ 用户暂停上传")
+        isPaused = true
+        pauseController.pause()  // 🔥 设置线程安全的暂停标志
+        uploadTask?.cancel()
+        uploadTask = nil
+        
+        // 将正在上传的文件标记回待上传状态
+        for index in mediaItems.indices {
+            if mediaItems[index].uploadStatus == .uploading {
+                mediaItems[index].uploadStatus = .pending
+            }
+        }
+    }
+    
+    private func resumeUpload() {
+        print("▶️ 用户恢复上传")
+        isPaused = false
+        pauseController.resume()  // 🔥 恢复线程安全的暂停标志
+        
+        // 将失败的文件重置为 pending
+        for index in mediaItems.indices {
+            let status = mediaItems[index].uploadStatus
+            switch status {
+            case .failed:
+                mediaItems[index].uploadStatus = .pending
+            default:
+                break
+            }
+        }
+        
+        // 创建新的上传任务
+        uploadTask = Task {
+            await batchUpload()
+        }
+    }
+    
+    // MARK: - 上传列表 Sheet 视图
+    
+    private var uploadingListSheet: some View {
+        NavigationView {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    let uploadingItems = mediaItems.enumerated().filter { $0.element.uploadStatus == .uploading }
+                    if uploadingItems.isEmpty {
+                        Text("暂无正在上传的文件")
+                            .foregroundColor(.secondary)
+                            .padding(.top, 50)
+                    } else {
+                        ForEach(uploadingItems, id: \.offset) { index, item in
+                            HStack(spacing: 12) {
+                                // 缩略图
+                                if let thumbnail = item.thumbnail {
+                                    thumbnail
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 50, height: 50)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.gray.opacity(0.2))
+                                        .frame(width: 50, height: 50)
+                                        .overlay(
+                                            Image(systemName: item.type == .video ? "video.fill" : (item.type == .livePhoto ? "livephoto" : "photo.fill"))
+                                                .foregroundColor(.gray)
+                                        )
+                                }
+                                
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.fileName)
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                    
+                                    ProgressView(value: item.uploadProgress)
+                                        .progressViewStyle(.linear)
+                                    
+                                    Text("\(Int(item.uploadProgress * 100))%")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                
+                                Spacer()
+                                
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                            }
+                            .padding(.horizontal)
+                            .padding(.vertical, 6)
+                            .background(Color.blue.opacity(0.05))
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("正在上传 (\(mediaItems.filter { $0.uploadStatus == .uploading }.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showUploadingList = false }
+                }
+            }
+        }
+    }
+    
+    private var completedListSheet: some View {
+        NavigationView {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    let completedItems = mediaItems.enumerated().filter { $0.element.uploadStatus == .success }
+                    if completedItems.isEmpty {
+                        Text("暂无已上传的文件")
+                            .foregroundColor(.secondary)
+                            .padding(.top, 50)
+                    } else {
+                        ForEach(completedItems, id: \.offset) { index, item in
+                            HStack(spacing: 12) {
+                                // 缩略图
+                                if let thumbnail = item.thumbnail {
+                                    thumbnail
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 50, height: 50)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.gray.opacity(0.2))
+                                        .frame(width: 50, height: 50)
+                                        .overlay(
+                                            Image(systemName: item.type == .video ? "video.fill" : (item.type == .livePhoto ? "livephoto" : "photo.fill"))
+                                                .foregroundColor(.gray)
+                                        )
+                                }
+                                
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.fileName)
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                    
+                                    Text(item.successMessage ?? "上传成功")
+                                        .font(.caption)
+                                        .foregroundColor(item.successMessage == "文件已存在" ? .blue : .green)
+                                }
+                                
+                                Spacer()
+                                
+                                Image(systemName: item.successMessage == "文件已存在" ? "checkmark.circle" : "checkmark.circle.fill")
+                                    .foregroundColor(item.successMessage == "文件已存在" ? .blue : .green)
+                            }
+                            .padding(.horizontal)
+                            .padding(.vertical, 6)
+                            .background(Color.green.opacity(0.05))
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("已上传 (\(mediaItems.filter { $0.uploadStatus == .success }.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showCompletedList = false }
+                }
+            }
+        }
+    }
+    
+    private var pendingListSheet: some View {
+        NavigationView {
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    let pendingItems = mediaItems.enumerated().filter { $0.element.uploadStatus == .pending }
+                    if pendingItems.isEmpty {
+                        Text("暂无待上传的文件")
+                            .foregroundColor(.secondary)
+                            .padding(.top, 50)
+                    } else {
+                        ForEach(pendingItems, id: \.offset) { index, item in
+                            HStack(spacing: 12) {
+                                // 缩略图
+                                if let thumbnail = item.thumbnail {
+                                    thumbnail
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 50, height: 50)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.gray.opacity(0.2))
+                                        .frame(width: 50, height: 50)
+                                        .overlay(
+                                            Image(systemName: item.type == .video ? "video.fill" : (item.type == .livePhoto ? "livephoto" : "photo.fill"))
+                                                .foregroundColor(.gray)
+                                        )
+                                }
+                                
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.fileName)
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                    
+                                    Text(formatFileSize(item.fileSize))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                
+                                Spacer()
+                                
+                                Image(systemName: "clock")
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal)
+                            .padding(.vertical, 6)
+                            .background(Color.gray.opacity(0.05))
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("待上传 (\(mediaItems.filter { $0.uploadStatus == .pending }.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showPendingList = false }
+                }
+            }
+        }
+    }
+    
     // 批量上传（并发版本 + 延迟加载优化）
     private func batchUpload() async {
         isUploading = true
-        uploadedCount = 0
         totalCount = mediaItems.count
-        successCount = 0
-        existingCount = 0
-        failedCount = 0
+        
+        // 🔥 从当前状态统计已完成的数量（支持恢复上传）
+        let alreadySuccessful = mediaItems.filter { $0.uploadStatus == .success }
+        let alreadyNewUploaded = alreadySuccessful.filter { $0.successMessage == "上传成功" }.count
+        let alreadyExisting = alreadySuccessful.filter { $0.successMessage == "文件已存在" }.count
+        let alreadyFailed = mediaItems.filter { 
+            if case .failed = $0.uploadStatus { return true }
+            return false
+        }.count
+        
+        // 使用已有的计数（恢复上传时保留之前的进度）
+        uploadedCount = alreadySuccessful.count + alreadyFailed
+        successCount = alreadyNewUploaded
+        existingCount = alreadyExisting
+        failedCount = alreadyFailed
+        
+        print("📊 初始化计数：已完成 \(uploadedCount)/\(totalCount)，新上传 \(successCount)，已存在 \(existingCount)，失败 \(failedCount)")
         
         // 🔥 清空文件存在性缓存
         fileExistsCache.removeAll()
@@ -2157,15 +2479,40 @@ struct ContentView: View {
         // 创建信号量控制并发数
         let semaphore = AsyncSemaphore(value: maxConcurrentUploads)
         
+        // 🔥 捕获 pauseController 的引用（线程安全）
+        let pauseCtrl = self.pauseController
+        
         // 使用 TaskGroup 进行并发上传
         await withTaskGroup(of: (Int, Result<(uploaded: Bool, message: String), Error>).self) { group in
             // 为每个文件添加上传任务
             for index in mediaItems.indices {
+                // 🔥 检查是否已暂停（使用线程安全的 pauseController）
+                if Task.isCancelled || pauseCtrl.isPaused {
+                    print("⏸️ 上传已暂停，跳过剩余 \(mediaItems.count - index) 个文件")
+                    break
+                }
+                
                 let item = mediaItems[index]
                 
+                // 🔥 跳过已成功上传的文件（恢复上传时使用）
+                if item.uploadStatus == .success {
+                    continue
+                }
+                
                 group.addTask {
+                    // 🔥 检查是否已暂停
+                    if Task.isCancelled || pauseCtrl.isPaused {
+                        return (index, .failure(NSError(domain: "Upload", code: -999, userInfo: [NSLocalizedDescriptionKey: "上传已暂停"])))
+                    }
+                    
                     // 等待信号量（控制并发数）
                     await semaphore.wait()
+                    
+                    // 🔥 再次检查是否已暂停
+                    if Task.isCancelled || pauseCtrl.isPaused {
+                        await semaphore.signal()
+                        return (index, .failure(NSError(domain: "Upload", code: -999, userInfo: [NSLocalizedDescriptionKey: "上传已暂停"])))
+                    }
                     
                     // 更新状态为上传中
                     await MainActor.run {
@@ -2202,10 +2549,10 @@ struct ContentView: View {
                             if !updatableItem.isDataLoaded {
                                 print("⏳ 延迟加载: 文件未上传，开始加载 \(updatableItem.fileName) 的完整数据")
                                 
-                                // 🔥 内存优化：加载前先释放缩略图
-                                await MainActor.run {
-                                    self.mediaItems[index].thumbnail = nil
-                                }
+                                // 🔥 不再释放缩略图，保留用于列表显示
+                                // await MainActor.run {
+                                //     self.mediaItems[index].thumbnail = nil
+                                // }
                                 
                                 try await self.loadFullData(for: &updatableItem)
                                 
@@ -2301,15 +2648,23 @@ struct ContentView: View {
                         
                         // 🔥 内存优化：立即释放已上传文件的数据
                         self.releaseUploadedFileData(at: index)
+                        self.uploadedCount += 1
                         
                     case .failure(let error):
-                        self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
-                        self.mediaItems[index].uploadProgress = 0
-                        self.failedCount += 1
-                        print("❌ 第 \(index + 1) 个文件上传失败: \(error.localizedDescription)")
+                        // 🔥 检查是否是暂停导致的，如果是则恢复为 pending 状态
+                        let nsError = error as NSError
+                        if nsError.code == -999 && nsError.domain == "Upload" {
+                            self.mediaItems[index].uploadStatus = .pending
+                            print("⏸️ 第 \(index + 1) 个文件因暂停而中断")
+                        } else {
+                            self.mediaItems[index].uploadStatus = .failed(error.localizedDescription)
+                            self.mediaItems[index].uploadProgress = 0
+                            self.failedCount += 1
+                            self.uploadedCount += 1
+                            print("❌ 第 \(index + 1) 个文件上传失败: \(error.localizedDescription)")
+                        }
                     }
                     
-                    self.uploadedCount += 1
                     let totalSuccess = self.successCount + self.existingCount
                     print("📊 进度: \(self.uploadedCount)/\(self.totalCount) (成功: \(totalSuccess), 失败: \(self.failedCount))")
                     
@@ -2321,6 +2676,13 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        
+        // 🔥 检查是否是暂停导致的结束
+        if isPaused || pauseController.isPaused {
+            print("⏸️ 上传已暂停，等待用户恢复")
+            // 暂停时保持 isUploading = true，以便显示恢复按钮
+            return
         }
         
         isUploading = false
@@ -2357,11 +2719,14 @@ struct ContentView: View {
         }
     }
     
-    // 🔥 内存优化：释放已上传文件的数据
+    // 🔥 内存优化：释放已上传文件的数据（保留缩略图用于列表显示）
     private func releaseUploadedFileData(at index: Int) {
         guard index < mediaItems.count else { return }
         
-        // 释放图片数据
+        // 🔥 保留缩略图 (thumbnail)，不要释放！
+        // mediaItems[index].thumbnail = nil  // 已注释，保留缩略图
+        
+        // 释放图片数据（上传数据，不是缩略图）
         mediaItems[index].data = nil
         
         // 释放视频 URL（如果是临时文件）
@@ -2379,14 +2744,14 @@ struct ContentView: View {
             mediaItems[index].livePhotoVideoURL = nil
         }
         
-        // 🔥 激进优化：也释放缩略图以进一步减少内存
-        mediaItems[index].thumbnail = nil
+        // 🔥 保留缩略图用于列表显示（不再激进释放）
+        // mediaItems[index].thumbnail = nil
         
         // 释放 PhotoPickerItem 和 PHAsset 引用
         mediaItems[index].photoPickerItem = nil
         mediaItems[index].asset = nil
         
-        print("🧹 释放第 \(index + 1) 个文件的所有数据")
+        print("🧹 释放第 \(index + 1) 个文件的上传数据（保留缩略图）")
     }
     
     // 🔥 处理内存警告
@@ -2413,14 +2778,17 @@ struct ContentView: View {
     
     // 检查文件是否已存在于服务器
     private func checkFileExists(fileName: String, fileType: String) async throws -> Bool {
-        // 🔥 先检查缓存，避免重复请求
-        let cacheKey = "\(fileType)_\(fileName)"
+        // 🔥 获取当前上传文件夹设置
+        let folder = UploadSettings.shared.uploadFolder ?? ""
+        
+        // 🔥 先检查缓存，避免重复请求（缓存 key 包含文件夹）
+        let cacheKey = "\(folder)_\(fileType)_\(fileName)"
         if let cached = fileExistsCache[cacheKey] {
             print("💾 使用缓存结果: \(fileName) - \(cached ? "已存在" : "不存在")")
             return cached
         }
         
-        print("🔍 检查文件是否已存在: \(fileName), 类型: \(fileType)")
+        print("🔍 检查文件是否已存在: \(fileName), 类型: \(fileType), 文件夹: \(folder)")
         print("   检查URL: \(checkFileExistsURL.absoluteString)")
         print("   当前服务器配置: \(serverHost):\(serverPort)")
         
@@ -2429,11 +2797,16 @@ struct ContentView: View {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 10  // 10秒超时
         
-        // 构建请求体
-        let requestBody: [String: String] = [
+        // 构建请求体（包含 folder 参数）
+        var requestBody: [String: String] = [
             "fileName": fileName,
             "fileType": fileType
         ]
+        
+        // 🔥 如果有自定义文件夹，添加到请求体
+        if !folder.isEmpty {
+            requestBody["folder"] = folder
+        }
         
         request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
         

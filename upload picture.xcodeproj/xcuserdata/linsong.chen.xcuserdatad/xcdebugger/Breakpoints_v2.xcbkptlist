@@ -16,7 +16,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1662"
             endingLineNumber = "1662"
-            landmarkName = "loadMediaFallback(photoItem:fileName:)"
+            landmarkName = "loadMediaFromAsset(asset:photoItem:fileName:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -32,7 +32,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1682"
             endingLineNumber = "1682"
-            landmarkName = "loadFullData(for:)"
+            landmarkName = "loadMediaFromAsset(asset:photoItem:fileName:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -48,7 +48,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "1705"
             endingLineNumber = "1705"
-            landmarkName = "loadFullData(for:)"
+            landmarkName = "loadMediaFromAsset(asset:photoItem:fileName:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -80,7 +80,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "2500"
             endingLineNumber = "2500"
-            landmarkName = "uploadSingleImage(data:fileName:asset:)"
+            landmarkName = "batchUpload()"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
