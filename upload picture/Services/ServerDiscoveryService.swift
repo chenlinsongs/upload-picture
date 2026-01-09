@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SystemConfiguration
+import Network  // 🔥 用于 TCP 端口探测
 
 // MARK: - 服务器发现管理器
 class ServerDiscoveryManager: ObservableObject {
@@ -285,38 +286,111 @@ class ServerDiscoveryManager: ObservableObject {
         return ips
     }
     
-    // 检查服务器是否存活
+    // 🔥 TCP 端口快速探测（使用 Network 框架，比 HTTP 快很多）
+    func checkPortOpen(ip: String, port: Int, timeout: TimeInterval = 0.3) async -> Bool {
+        return await withCheckedContinuation { continuation in
+            // 使用 NWConnection 进行 TCP 连接探测
+            let host = NWEndpoint.Host(ip)
+            let nwPort = NWEndpoint.Port(integerLiteral: UInt16(port))
+            
+            // 创建 TCP 连接参数
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            
+            let connection = NWConnection(host: host, port: nwPort, using: parameters)
+            
+            var hasResumed = false
+            let lock = NSLock()
+            
+            // 设置超时定时器
+            let timeoutWorkItem = DispatchWorkItem {
+                lock.lock()
+                if !hasResumed {
+                    hasResumed = true
+                    lock.unlock()
+                    connection.cancel()
+                    continuation.resume(returning: false)
+                } else {
+                    lock.unlock()
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutWorkItem)
+            
+            // 监听连接状态
+            connection.stateUpdateHandler = { state in
+                lock.lock()
+                guard !hasResumed else {
+                    lock.unlock()
+                    return
+                }
+                
+                switch state {
+                case .ready:
+                    // 连接成功，端口开放
+                    hasResumed = true
+                    lock.unlock()
+                    timeoutWorkItem.cancel()
+                    connection.cancel()
+                    continuation.resume(returning: true)
+                    
+                case .failed(_), .cancelled:
+                    // 连接失败，端口关闭
+                    hasResumed = true
+                    lock.unlock()
+                    timeoutWorkItem.cancel()
+                    connection.cancel()
+                    continuation.resume(returning: false)
+                    
+                case .waiting(let error):
+                    // 等待中遇到错误（如连接被拒绝）
+                    if case .posix(let posixError) = error {
+                        if posixError == .ECONNREFUSED {
+                            hasResumed = true
+                            lock.unlock()
+                            timeoutWorkItem.cancel()
+                            connection.cancel()
+                            continuation.resume(returning: false)
+                            return
+                        }
+                    }
+                    lock.unlock()
+                    
+                default:
+                    lock.unlock()
+                }
+            }
+            
+            // 启动连接
+            connection.start(queue: DispatchQueue.global(qos: .userInitiated))
+        }
+    }
+    
+    // 检查服务器是否存活（先 TCP 探测，再 HTTP 获取信息）
     func checkServer(ip: String, port: Int) async -> ServerInfo? {
+        // 🔥 第一步：TCP 快速探测端口是否开放（0.3秒超时）
+        let portOpen = await checkPortOpen(ip: ip, port: port, timeout: 0.3)
+        
+        if !portOpen {
+            // 端口未开放，直接返回 nil（非常快）
+            return nil
+        }
+        
+        // 🔥 第二步：端口开放，发送 HTTP 请求获取服务器信息
+        print("🔌 端口开放: \(ip):\(port)，正在获取服务器信息...")
+        
         let urlString = "http://\(ip):\(port)/image/server-info"
         guard let url = URL(string: urlString) else { return nil }
         
         var request = URLRequest(url: url)
-        request.timeoutInterval = 1  // 1000毫秒超时（快速扫描）
+        request.timeoutInterval = 2  // HTTP 请求可以稍长一点
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             
-            // 打印详细的响应信息
-            if ip == "192.168.18.147" {
-                print("📡 收到服务器响应:")
-                print("   URL: \(urlString)")
-                print("   数据大小: \(data.count) 字节")
-                if let responseString = String(data: data, encoding: .utf8) {
-                    print("   响应内容: \(responseString)")
-                }
-            }
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                print("❌ 响应类型错误")
-                return nil
-            }
-            
-            print("   HTTP状态码: \(httpResponse.statusCode)")
-            
-            guard httpResponse.statusCode == 200 else {
-                print("❌ HTTP状态码不是200")
+            guard let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
                 return nil
             }
             
@@ -326,25 +400,17 @@ class ServerDiscoveryManager: ObservableObject {
                 serverInfo = try JSONDecoder().decode(ServerInfo.self, from: data)
             } catch {
                 print("❌ JSON解析失败: \(error)")
-                if let jsonString = String(data: data, encoding: .utf8) {
-                    print("   原始JSON: \(jsonString)")
-                }
                 return nil
             }
             
             serverInfo.port = String(port)
             
-            // 成功找到服务器，打印详细信息
-            print("🎉 成功连接服务器: \(ip):\(port)")
-            print("   服务器名称: \(serverInfo.computerName)")
+            // 成功找到服务器
+            print("🎉 成功连接服务器: \(ip):\(port) - \(serverInfo.computerName)")
             
             return serverInfo
         } catch {
-            // 只在特定IP打印错误（避免日志过多）
-            if ip == "192.168.18.147" {
-                print("❌ 连接 \(ip):\(port) 失败: \(error.localizedDescription)")
-                print("   错误详情: \(error)")
-            }
+            print("❌ HTTP请求失败: \(ip):\(port) - \(error.localizedDescription)")
             return nil
         }
     }

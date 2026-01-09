@@ -329,25 +329,46 @@ struct ServerSelectionView: View {
         }
     }
     
-    // 服务器网格视图
+    // 服务器网格视图 - 居中显示
     private var serverGridView: some View {
-        LazyVGrid(
-            columns: [
-                GridItem(.adaptive(minimum: 140, maximum: 160), spacing: 20)
-            ],
-            spacing: 20
-        ) {
-            ForEach(serverDiscovery.discoveredServers) { server in
-                AirDropServerCard(
-                    server: server,
-                    isSelected: selectedServer?.id == server.id && selectedServer?.port == server.port,
-                    action: {
-                        selectServer(server)
+        Group {
+            if serverDiscovery.discoveredServers.count <= 2 {
+                // 🔥 1-2个服务器时，使用 HStack 居中显示
+                HStack(spacing: 20) {
+                    ForEach(serverDiscovery.discoveredServers) { server in
+                        AirDropServerCard(
+                            server: server,
+                            isSelected: selectedServer?.id == server.id && selectedServer?.port == server.port,
+                            action: {
+                                selectServer(server)
+                            }
+                        )
+                        .frame(width: 150)
                     }
-                )
+                }
+                .frame(maxWidth: .infinity)  // 让 HStack 占满宽度，内容自动居中
+            } else {
+                // 🔥 3个或更多服务器时，使用网格布局
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 20),
+                        GridItem(.flexible(), spacing: 20)
+                    ],
+                    spacing: 20
+                ) {
+                    ForEach(serverDiscovery.discoveredServers) { server in
+                        AirDropServerCard(
+                            server: server,
+                            isSelected: selectedServer?.id == server.id && selectedServer?.port == server.port,
+                            action: {
+                                selectServer(server)
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 24)
             }
         }
-        .padding(.horizontal, 24)
     }
     
     // 选择服务器并立即开始上传
