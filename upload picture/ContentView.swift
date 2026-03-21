@@ -205,6 +205,17 @@ struct ContentView: View {
                 }
                 .tag(1)
         }
+        .onAppear {
+            restoreLastServer()
+        }
+    }
+    
+    /// 启动时恢复上次使用的服务器
+    private func restoreLastServer() {
+        guard selectedServer == nil, let lastServer = UploadSettings.shared.lastServerInfo else { return }
+        serverHost = lastServer.ipAddress
+        serverPort = lastServer.port
+        print("🔄 已恢复上次使用的服务器: \(lastServer.displayName)")
     }
     
     // MARK: - 上传Tab

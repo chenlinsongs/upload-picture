@@ -20,6 +20,7 @@ struct ServerSelectionView: View {
     @State private var testResult: String = ""
     @State private var isTesting: Bool = false
     @State private var showConfirmButton: Bool = false
+    @State private var lastUsedServer: ServerInfo?
     
     // 🔥 用于跟踪当前聚焦的输入框，支持粘贴功能
     enum InputField {
@@ -32,6 +33,11 @@ struct ServerSelectionView: View {
             VStack(spacing: 0) {
                 ScrollView {
                 VStack(spacing: 20) {
+                    // 上次使用的服务器（快速选择）
+                    if let server = lastUsedServer, !serverDiscovery.isScanning {
+                        lastUsedServerSection(server: server)
+                    }
+                    
                     // 扫描控制区域
                     if !serverDiscovery.isScanning {
                         VStack(spacing: 16) {
@@ -320,10 +326,20 @@ struct ServerSelectionView: View {
                 }
             }
             .onAppear {
-                // 重置扫描状态，避免显示上次扫描的结果
                 serverDiscovery.scanCompleted = false
-                // 清除之前选中的服务器，要求用户重新选择
-                selectedServer = nil
+                
+                // 加载上次使用的服务器（优先当前选中，其次持久化记录）
+                lastUsedServer = selectedServer ?? UploadSettings.shared.lastServerInfo
+                
+                // 自动填充上次手动输入的 IP 和端口
+                let settings = UploadSettings.shared
+                if !settings.lastManualIP.isEmpty {
+                    manualIP = settings.lastManualIP
+                }
+                if !settings.lastManualPort.isEmpty {
+                    manualPort = settings.lastManualPort
+                }
+                
                 serverDiscovery.triggerLocalNetworkPermission()
             }
         }
@@ -377,10 +393,10 @@ struct ServerSelectionView: View {
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
         
-        // 选中服务器
         selectedServer = server
         serverHost = server.ipAddress
         serverPort = server.port
+        UploadSettings.shared.saveLastServer(server)
         print("✅ 已选择服务器: \(server.displayName) (用户: \(server.userName))")
         
         // 如果扫描还在进行，停止扫描
@@ -469,12 +485,13 @@ struct ServerSelectionView: View {
                     isTesting = false
                     showConfirmButton = true
                     
-                    // 🔥 保存服务器信息，使用用户输入的 IP 而不是服务器返回的 IP
-                    // 这对于 VPN 场景很重要：用户输入 VPN IP，但服务器返回的是内网 IP
                     var manualServerInfo = serverInfo
-                    manualServerInfo.ipAddress = manualIP  // 🔥 使用用户输入的 IP
+                    manualServerInfo.ipAddress = manualIP
                     manualServerInfo.port = manualPort
                     selectedServer = manualServerInfo
+                    
+                    // 保存手动输入的 IP/端口，下次自动填充
+                    UploadSettings.shared.saveLastManualInput(ip: manualIP, port: manualPort)
                     
                     print("✅ 测试成功，显示确认按钮")
                     print("📡 使用用户输入的 IP: \(manualIP):\(manualPort)")
@@ -498,9 +515,12 @@ struct ServerSelectionView: View {
         print("✅ 确认使用服务器: \(manualIP):\(manualPort)")
         print("📡 最终配置: serverHost=\(serverHost), serverPort=\(serverPort)")
         
-        // 关闭页面前先停止扫描
         if serverDiscovery.isScanning {
             serverDiscovery.stopScanning()
+        }
+        
+        if let server = selectedServer {
+            UploadSettings.shared.saveLastServer(server)
         }
         
         // 获取服务器显示名称（优先使用用户名，否则使用 IP）
@@ -518,5 +538,79 @@ struct ServerSelectionView: View {
         }
         
         isPresented = false
+    }
+    
+    // 上次使用的服务器区域
+    private func lastUsedServerSection(server: ServerInfo) -> some View {
+        VStack(spacing: 12) {
+            HStack {
+                Image(systemName: "clock.arrow.circlepath")
+                    .foregroundColor(.secondary)
+                Text("上次使用的服务器")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 24)
+            
+            Button(action: {
+                selectServer(server)
+            }) {
+                HStack(spacing: 16) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.blue.opacity(0.6), Color.cyan.opacity(0.4)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 50, height: 50)
+                        
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 22))
+                            .foregroundColor(.white)
+                    }
+                    
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(server.userName)
+                            .font(.body)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.primary)
+                        Text("\(server.ipAddress):\(server.port)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        if !server.computerName.isEmpty {
+                            Text(server.computerName)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
+                    Spacer()
+                    
+                    Image(systemName: "chevron.right.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundColor(.blue)
+                }
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(Color(.systemBackground))
+                        .shadow(color: Color.blue.opacity(0.15), radius: 6, x: 0, y: 2)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.blue.opacity(0.2), lineWidth: 1)
+                )
+            }
+            .buttonStyle(PlainButtonStyle())
+            .padding(.horizontal, 24)
+            
+            Divider()
+                .padding(.horizontal, 24)
+                .padding(.top, 4)
+        }
+        .padding(.top, 16)
     }
 }

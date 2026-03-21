@@ -112,6 +112,10 @@ class ServerBrowserViewModel: ObservableObject {
             if mediaRoots.count == 1 {
                 await selectRoot(mediaRoots[0])
             }
+        } catch is CancellationError {
+            print("⚠️ 加载根目录被取消")
+        } catch let error as URLError where error.code == .cancelled {
+            print("⚠️ 加载根目录被取消")
         } catch {
             errorMessage = "加载相册库失败: \(error.localizedDescription)"
         }
@@ -209,6 +213,12 @@ class ServerBrowserViewModel: ObservableObject {
             
             // ✅ 缩略图将在 MediaCard 的 .onAppear 中按需加载
             
+        } catch is CancellationError {
+            isLoading = false
+            print("⚠️ 加载被取消（CancellationError）")
+        } catch let error as URLError where error.code == .cancelled {
+            isLoading = false
+            print("⚠️ 加载被取消（URLError.cancelled）")
         } catch {
             errorMessage = "加载失败: \(error.localizedDescription)"
             isLoading = false
@@ -253,6 +263,12 @@ class ServerBrowserViewModel: ObservableObject {
             
             print("📄 已加载: 文件夹=\(folders.count), 媒体=\(files.count), 总数=\(totalItems), 还有更多=\(hasMore)")
             
+        } catch is CancellationError {
+            isLoadingMore = false
+            print("⚠️ 加载更多被取消")
+        } catch let error as URLError where error.code == .cancelled {
+            isLoadingMore = false
+            print("⚠️ 加载更多被取消")
         } catch {
             print("❌ 加载更多失败: \(error)")
             isLoadingMore = false
@@ -325,9 +341,11 @@ class ServerBrowserViewModel: ObservableObject {
     }
     
     func refresh() async {
-        // 刷新时不清空数据，直接重新加载
-        isLoading = true
-        await loadCurrentDirectory()
+        // 使用非结构化 Task 防止 .refreshable 取消导致网络请求被中断
+        let task = Task {
+            await loadCurrentDirectory()
+        }
+        await task.value
     }
     
     // MARK: - 缩略图加载（新版：由 MediaCard 自己管理状态）

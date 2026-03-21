@@ -14,20 +14,26 @@ struct ServerInfo: Codable, Identifiable, Equatable {
     let timestamp: Int64
     
     var id: String { ipAddress }
-    var port: String = ""  // 用于存储发现的端口（不参与JSON解析）
+    var port: String = ""
     
-    // 自定义编码键，排除port字段
     enum CodingKeys: String, CodingKey {
-        case hostName
-        case userHome
-        case osVersion
-        case computerName
-        case success
-        case osArch
-        case ipAddress
-        case osName
-        case userName
-        case timestamp
+        case hostName, userHome, osVersion, computerName, success, osArch
+        case ipAddress, osName, userName, timestamp, port
+    }
+    
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hostName = try container.decode(String.self, forKey: .hostName)
+        userHome = try container.decode(String.self, forKey: .userHome)
+        osVersion = try container.decode(String.self, forKey: .osVersion)
+        computerName = try container.decode(String.self, forKey: .computerName)
+        success = try container.decode(Bool.self, forKey: .success)
+        osArch = try container.decode(String.self, forKey: .osArch)
+        ipAddress = try container.decode(String.self, forKey: .ipAddress)
+        osName = try container.decode(String.self, forKey: .osName)
+        userName = try container.decode(String.self, forKey: .userName)
+        timestamp = try container.decode(Int64.self, forKey: .timestamp)
+        port = try container.decodeIfPresent(String.self, forKey: .port) ?? ""
     }
     
     // 显示名称
