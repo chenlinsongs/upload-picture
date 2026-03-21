@@ -208,6 +208,9 @@ struct MediaPreviewPage: View {
     @State private var showSuccessAlert = false
     @State private var isLoadingComplete = false
     
+    /// 当前加载操作的唯一 ID，用于过滤旧的进度回调
+    @State private var currentLoadID: UUID?
+    
     // 🔥 Live Photo 相关状态
     @State private var livePhoto: PHLivePhoto?
     @State private var livePhotoImageURL: URL?
@@ -636,29 +639,41 @@ struct MediaPreviewPage: View {
     // MARK: - 加载方法
     
     private func loadFullImage() async {
+        if fullImage != nil { return }
+        if isLoadingInternal { return }
+        
+        let loadID = UUID()
+        currentLoadID = loadID
+        
         isLoadingInternal = true
-        onLoadingStateChanged?(true)  // 🔥 同步更新外部状态
+        onLoadingStateChanged?(true)
         loadProgress = 0.0
         loadedBytes = 0
         totalBytes = 0
         loadSpeed = 0.0
         defer { 
-            isLoadingInternal = false
-            onLoadingStateChanged?(false)  // 🔥 同步更新外部状态
+            if currentLoadID == loadID {
+                isLoadingInternal = false
+                onLoadingStateChanged?(false)
+            }
         }
         
         do {
             let data = try await viewModel.loadFullImage(
                 file: file,
                 progressHandler: { progress in
+                    guard self.currentLoadID == loadID else { return }
                     self.loadProgress = progress
                 },
                 detailHandler: { loaded, total, speed in
+                    guard self.currentLoadID == loadID else { return }
                     self.loadedBytes = loaded
                     self.totalBytes = total
                     self.loadSpeed = speed
                 }
             )
+            
+            guard currentLoadID == loadID else { return }
             
             if let uiImage = UIImage(data: data) {
                 fullImage = Image(uiImage: uiImage)
@@ -671,12 +686,18 @@ struct MediaPreviewPage: View {
     
     // 🔥 加载 Live Photo（同时下载图片和视频，合成 PHLivePhoto）
     private func loadLivePhoto() async {
+        if livePhoto != nil { return }
+        if isLoadingInternal { return }
+        
+        let loadID = UUID()
+        currentLoadID = loadID
+        
         print("🔹 loadLivePhoto() 开始 [MediaPreviewPage]")
         isLoadingInternal = true
         onLoadingStateChanged?(true)
         livePhotoProgress = 0.0
         defer { 
-            if livePhoto == nil {
+            if livePhoto == nil && currentLoadID == loadID {
                 isLoadingInternal = false
                 onLoadingStateChanged?(false)
             }
@@ -906,9 +927,12 @@ struct MediaPreviewPage: View {
     }
     
     private func loadVideo() async {
+        if player != nil { return }
+        if isLoadingInternal { return }
+        
         await MainActor.run {
             isLoadingInternal = true
-            onLoadingStateChanged?(true)  // 🔥 同步更新外部状态
+            onLoadingStateChanged?(true)
             loadProgress = 0.0
             loadedBytes = 0
             totalBytes = 0
@@ -1089,6 +1113,13 @@ struct MediaPreviewPage: View {
     // MARK: - 资源清理
     
     private func cleanupResources() {
+        // 使旧的进度回调失效
+        currentLoadID = nil
+        
+        // 重置加载状态，确保视图重新出现时能正常发起新的加载
+        isLoadingInternal = false
+        downloadState = .waiting
+        
         // 停止并清理播放器
         if let player = player {
             player.pause()
@@ -1153,6 +1184,7 @@ private class MediaPreviewLivePhotoDownloadDelegate: NSObject, URLSessionDownloa
     
     private var lastUpdateTime: Date?
     private var lastBytes: Int64 = 0
+    private var hasCompleted = false
     
     init(isImage: Bool, onProgress: @escaping (Double, Double) -> Void, onComplete: @escaping (Result<Data, Error>) -> Void) {
         self.isImage = isImage
@@ -1160,13 +1192,19 @@ private class MediaPreviewLivePhotoDownloadDelegate: NSObject, URLSessionDownloa
         self.onComplete = onComplete
     }
     
+    private func completeOnce(_ result: Result<Data, Error>) {
+        guard !hasCompleted else { return }
+        hasCompleted = true
+        onComplete(result)
+    }
+    
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         do {
             let data = try Data(contentsOf: location)
             onProgress(1.0, 0)
-            onComplete(.success(data))
+            completeOnce(.success(data))
         } catch {
-            onComplete(.failure(error))
+            completeOnce(.failure(error))
         }
         session.invalidateAndCancel()
     }
@@ -1178,11 +1216,9 @@ private class MediaPreviewLivePhotoDownloadDelegate: NSObject, URLSessionDownloa
             lastUpdateTime = now
         }
         
-        // 每 100ms 更新一次进度
         if let lastUpdate = lastUpdateTime, now.timeIntervalSince(lastUpdate) >= 0.1 {
             let progress = totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
             
-            // 计算速率
             let bytesThisInterval = totalBytesWritten - lastBytes
             let timeInterval = now.timeIntervalSince(lastUpdate)
             let speed = timeInterval > 0 ? Double(bytesThisInterval) / timeInterval : 0
@@ -1196,7 +1232,7 @@ private class MediaPreviewLivePhotoDownloadDelegate: NSObject, URLSessionDownloa
     
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error = error {
-            onComplete(.failure(error))
+            completeOnce(.failure(error))
         }
         session.invalidateAndCancel()
     }
